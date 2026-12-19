@@ -107,6 +107,22 @@ class MockYabaiRunner:
             lbl = args[2]
             self.signals = [s for s in self.signals if s.get("label") != lbl]
             return ""
+        if args[:2] == ("signal", "--list"):
+            return json.dumps(self.signals)
+        if args[0] == "config":
+            if len(args) == 3:
+                self.config[args[1]] = args[2]
+            elif len(args) == 5 and args[1] == "--space":
+                self.config[f"space:{args[2]}:{args[3]}"] = args[4]
+            return ""
+        if args[:2] == ("space", "--focus"):
+            target = args[2]
+            if target.isdecimal():
+                idx = int(target)
+                for s in self.spaces:
+                    s["has-focus"] = s["index"] == idx
+                    s["is-visible"] = s["index"] == idx
+            return ""
         if args[:2] == ("space", "--create"):
             if not self.create_space_noop:
                 new_idx = len(self.spaces) + 1
@@ -139,7 +155,7 @@ class MockYabaiRunner:
                 if s["index"] == idx:
                     s["label"] = args[3]
             return ""
-        if args[0] == "window" and len(args) >= 3:
+        if args[0] == "window" and len(args) >= 3 and args[1].isdecimal():
             wid = int(args[1])
             win = next((w for w in self.windows if w["id"] == wid), None)
             if win:
@@ -147,6 +163,10 @@ class MockYabaiRunner:
                     _, x, y = args[3].split(":")
                     win["frame"]["x"] = float(x)
                     win["frame"]["y"] = float(y)
+                elif args[2] == "--move" and args[3].startswith("rel:"):
+                    _, dx, dy = args[3].split(":")
+                    win["frame"]["x"] += float(dx)
+                    win["frame"]["y"] += float(dy)
                 elif args[2] == "--resize" and args[3].startswith("abs:"):
                     _, w, h = args[3].split(":")
                     win["frame"]["w"] = float(w)
@@ -157,6 +177,14 @@ class MockYabaiRunner:
                     win["sub-layer"] = args[3]
                 elif args[2] == "--space":
                     win["space"] = int(args[3])
+                elif args[2] == "--minimize":
+                    win["is-minimized"] = True
+                    win["has-focus"] = False
+                elif args[2] == "--deminimize":
+                    win["is-minimized"] = False
+                elif args[2] == "--focus":
+                    for other in self.windows:
+                        other["has-focus"] = other["id"] == wid
                 elif args[2] == "--close":
                     self.windows = [w for w in self.windows if w["id"] != wid]
             return ""
@@ -574,3 +602,100 @@ def test_gc_prunes_leaked_agent_signals(tmp_path, monkeypatch):
     res = wm.sandbox_gc()
     assert res["pruned_signals"] == [f"{AGENT_SIGNAL_PREFIX}deadbeef"]
     assert [s["label"] for s in runner.signals] == ["barista-space-change"]
+
+
+def test_config_get_set_tune_export_and_user_config(tmp_path):
+    cfg_path = tmp_path / "yaya-config.json"
+    wm, runner = make_wm(tmp_path)
+    wm.config_path = cfg_path
+
+    init_res = wm.init_user_config()
+    assert init_res["created"] is True
+    assert cfg_path.exists()
+    assert wm.init_user_config()["created"] is False
+
+    res_set = wm.config_set("window_gap", "8")
+    assert res_set["actual"] == "8"
+    assert wm.config_get_all("window_gap") == {"window_gap": "8"}
+
+    dry = wm.config_tune("airy", dry_run=True)
+    assert dry["settings"]["window_gap"] == "8"
+    live = wm.config_tune("razor", dry_run=False)
+    assert live["preset"] == "razor"
+    assert runner.config["window_gap"] == "2"
+
+    exp = wm.config_export()
+    assert exp["version"] == "yabai-v7.1.18"
+    assert "config" in exp and "rules" in exp and "signals" in exp
+
+
+def test_win_focus_summon_scratchpad_swap_nudge(tmp_path):
+    wm, runner = make_wm(tmp_path)
+
+    # Summon Safari (currently on Space 2) to Space 1 and focus
+    sum_res = wm.win_summon("Safari", layout="center")
+    assert sum_res["to_space"] == 1
+    safari = next(w for w in runner.windows if w["app"] == "Safari")
+    assert safari["space"] == 1
+    assert safari["has-focus"] is True
+
+    # Scratchpad toggle: Safari is currently focused on Space 1 -> stashes (minimizes)
+    stashed = wm.win_scratchpad("Safari")
+    assert stashed["action"] == "stashed"
+    assert safari["is-minimized"] is True
+
+    # Scratchpad toggle again: deminimizes, centers, and focuses
+    shown = wm.win_scratchpad("Safari", width_frac=0.6, height_frac=0.6)
+    assert shown["action"] == "shown"
+    assert safari["is-minimized"] is False
+    assert safari["has-focus"] is True
+
+    # Nudge and swap
+    orig_x = safari["frame"]["x"]
+    wm.win_nudge("right", step=50, target=str(safari["id"]))
+    assert safari["frame"]["x"] == orig_x + 50.0
+    assert wm.win_swap("west") == {"swapped": "west"}
+
+
+def test_space_switch_by_label_and_space_clean(tmp_path):
+    wm, runner = make_wm(tmp_path)
+
+    # Switch by Space label ("work" -> space 1)
+    sw = wm.space_switch("work")
+    assert sw["switched_to"] == 1
+    assert sw["label"] == "work"
+
+    # Space 3 is empty, non-visible, unlocked -> clean destroys Space 3 only
+    dry = wm.space_clean(dry_run=True)
+    assert [s["index"] for s in dry["destroyed"]] == [3]
+    real = wm.space_clean(dry_run=False)
+    assert [s["index"] for s in real["destroyed"]] == [3]
+    assert [s["index"] for s in runner.spaces] == [1, 2]
+
+
+def test_mcp_extended_config_and_win_actions(tmp_path):
+    wm, _ = make_wm(tmp_path)
+    cfg = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "yaya_observe", "arguments": {"mode": "config", "target": "external_bar"}},
+    })
+    assert json.loads(cfg["result"]["content"][0]["text"]) == {"external_bar": "all:28:0"}
+
+    tuned = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {"name": "yaya_layout", "arguments": {"action": "config_tune", "preset": "airy", "dry_run": True}},
+    })
+    assert json.loads(tuned["result"]["content"][0]["text"])["preset"] == "airy"
+
+    sw = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {"name": "yaya_act", "arguments": {"action": "space_switch", "target": "work"}},
+    })
+    assert json.loads(sw["result"]["content"][0]["text"])["switched_to"] == 1
+

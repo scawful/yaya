@@ -23,7 +23,12 @@ Agents driving macOS GUIs usually burn tokens on full-screen screenshots, hijack
 - **Event-Driven Signals (`yaya wait-for`)**: Auto-cleaned `yabai -m signal` waits for `window-created`, `title-change`, `dialog`, and `window-destroyed`.
 - **Semantic Accessibility Tree & Background Actions (`yaya ax-tree`, `yaya ax-action`)**: Native Swift AX walker with `_AXUIElementGetWindow` window matching, regex `--query` filtering, and background `AXPress` / `focus` / `set-value`.
 - **Declarative Layouts (`yaya arrange`), Named Workflow Profiles (`yaya profile`), & UUID Snapshots (`yaya snapshot`)**: Presets (`side-by-side`, `focus-and-stack`, `tri-pane`, `grid`, `center`, `pip`, `tile-bsp`), built-in profiles (`oracle-dev`, `review-swarm`, `studio`) with automatic pre-apply undo snapshots, and Mission Control reorder-safe rollback.
-- **Slim 4-Tool MCP Server (`mcp_server.py`)**: Consolidates all capabilities into `yaya_observe`, `yaya_sandbox`, `yaya_layout`, and `yaya_act` (~3.5 KB total schema, compact JSON by default).
+- **Yabai Config, Smart Window/Space Controls, & Multi-Harness Wiring (`yaya config`, `yaya win`, `yaya space`, `yaya wire`)**:
+  - `yaya init-config` creates `~/.config/yaya/config.json` for HUD, OS guard, and scratchpad defaults.
+  - `yaya config get|set|tune|export` inspects/modifies live yabai settings and applies ergonomic tuning presets (`razor`, `airy`, `focus`, `presentation`).
+  - `yaya win focus|summon|scratchpad|swap|nudge` and `yaya space switch|clean` provide fast, OS-guarded window/Space control (ideal for `skhd` leader shortcuts).
+  - `yaya wire --targets cursor,claude,codex` idempotently registers the slim 4-tool MCP server across harnesses with automatic `.bak-yaya` backups.
+- **Slim 4-Tool MCP Server (`mcp_server.py`)**: Consolidates all capabilities into `yaya_observe`, `yaya_sandbox`, `yaya_layout`, and `yaya_act` (~3.8 KB total schema, compact JSON by default).
 
 ---
 
@@ -62,6 +67,17 @@ yaya hud "Agent active on sp#4" --color peach --duration 1.5
 yaya profile list
 yaya profile apply review-swarm --dry-run
 yaya profile undo review-swarm
+
+# Live yabai config inspection, ergonomic tuning, smart window/space ops
+yaya init-config
+yaya config get
+yaya config tune airy --dry-run
+yaya win scratchpad Ghostty
+yaya space switch work
+yaya space clean --dry-run
+
+# Auto-wire slim 4-tool MCP server into Cursor, Claude, and Codex (with backups)
+yaya wire --targets cursor,claude,codex
 ```
 
 ## MCP Registration (Cursor / Claude / Codex)

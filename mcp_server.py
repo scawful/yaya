@@ -20,12 +20,12 @@ from yaya import YabaiError, YabaiWM, compact_scene
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "yaya_observe",
-        "description": "Read-only macOS window/space inspection, offscreen CGWindowID capture, or AX tree dump.",
+        "description": "Read-only macOS window/space inspection, yabai config read, offscreen CGWindowID capture, or AX tree dump.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["scene", "window", "doctor", "os_state", "ax_tree", "capture"]},
-                "target": {"type": "string", "description": "Window ID or app/title regex (window/ax_tree/capture)."},
+                "mode": {"type": "string", "enum": ["scene", "window", "doctor", "os_state", "config", "ax_tree", "capture"]},
+                "target": {"type": "string", "description": "Window ID, app/title regex, or yabai config key."},
                 "space": {"type": "integer", "description": "Filter space index (scene)."},
                 "query": {"type": "string", "description": "Filter regex for AX nodes (ax_tree)."},
                 "interactive_only": {"type": "boolean"},
@@ -66,16 +66,21 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "yaya_layout",
-        "description": "Arrange windows, apply/undo workflow profiles, or save/diff/restore UUID snapshots.",
+        "description": "Arrange windows, apply/undo workflow profiles, tune yabai config, clean spaces, or manage UUID snapshots.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["arrange", "profile_list", "profile_apply", "profile_undo", "snapshot_save", "snapshot_diff", "snapshot_restore"],
+                    "enum": [
+                        "arrange", "profile_list", "profile_apply", "profile_undo",
+                        "snapshot_save", "snapshot_diff", "snapshot_restore",
+                        "config_set", "config_tune", "space_clean",
+                    ],
                 },
-                "preset": {"type": "string", "enum": ["side-by-side", "focus-and-stack", "tri-pane", "grid", "center", "pip", "tile-bsp"]},
-                "name": {"type": "string", "description": "Profile or snapshot name."},
+                "preset": {"type": "string", "description": "Layout preset or config tune preset (razor/airy/focus/presentation)."},
+                "name": {"type": "string", "description": "Profile/snapshot name or yabai config key."},
+                "value": {"type": "string", "description": "Value for config_set."},
                 "space": {"type": "integer"},
                 "lease_id": {"type": "string"},
                 "window_ids": {"type": "array", "items": {"type": "integer"}},
@@ -93,11 +98,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "yaya_act",
-        "description": "Background semantic AX action, visual pixel-delta watchdog, or event-driven yabai signal wait.",
+        "description": "Background AX actions, visual delta watchdog, yabai signal wait, HUD indicator, or smart win/space actions.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["ax_action", "assert_changed", "wait_for", "hud"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "ax_action", "assert_changed", "wait_for", "hud",
+                        "win_focus", "win_summon", "win_scratchpad", "space_switch",
+                    ],
+                },
                 "target": {"type": "string"},
                 "label": {"type": "string"},
                 "hud_mode": {"type": "string", "enum": ["banner", "border"]},
@@ -168,6 +179,8 @@ def dispatch_tool(wm: YabaiWM, name: str, args: dict[str, Any]) -> Any:
             return wm.doctor()
         if mode == "os_state":
             return wm.os_state()
+        if mode == "config":
+            return wm.config_get_all(key=args.get("target"))
         if mode == "ax_tree":
             return wm.ax_tree(
                 target=str(args["target"]),
@@ -262,6 +275,12 @@ def dispatch_tool(wm: YabaiWM, name: str, args: dict[str, Any]) -> Any:
         if action == "snapshot_restore":
             res = wm.snapshot_restore(str(args["name"]), dry_run=bool(args.get("dry_run", False)))
             return res if verbose else _compact_restore(res)
+        if action == "config_set":
+            return wm.config_set(str(args["name"]), str(args["value"]), space=args.get("space"))
+        if action == "config_tune":
+            return wm.config_tune(str(args["preset"]), dry_run=bool(args.get("dry_run", False)))
+        if action == "space_clean":
+            return wm.space_clean(dry_run=bool(args.get("dry_run", False)))
         raise ValueError(f"unsupported layout action: {action}")
 
     if name == "yaya_act":
@@ -299,6 +318,14 @@ def dispatch_tool(wm: YabaiWM, name: str, args: dict[str, Any]) -> Any:
                 color=str(args.get("color", "peach")),
                 duration=float(args.get("duration", 1.4)),
             )
+        if action == "win_focus":
+            return wm.win_focus(str(args["target"]))
+        if action == "win_summon":
+            return wm.win_summon(str(args["target"]), layout=args.get("label"))
+        if action == "win_scratchpad":
+            return wm.win_scratchpad(str(args["target"]))
+        if action == "space_switch":
+            return wm.space_switch(str(args["target"]))
         raise ValueError(f"unsupported act action: {action}")
 
     raise KeyError(f"Unknown tool: {name}")

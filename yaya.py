@@ -36,9 +36,97 @@ AGENT_RULE_PREFIX = "yaya-"
 AGENT_SIGNAL_PREFIX = "yaya-sig-"
 SUBLAYER_RANK = {"below": 0, "normal": 1, "above": 2}
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "yaya"
-DEFAULT_PROFILES_DIR = Path.home() / ".config" / "yaya" / "profiles"
+DEFAULT_CONFIG_DIR = Path.home() / ".config" / "yaya"
+DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "config.json"
+DEFAULT_PROFILES_DIR = DEFAULT_CONFIG_DIR / "profiles"
 BUILTIN_PROFILES_DIR = Path(__file__).resolve().parent / "profiles"
 DEFAULT_BARISTA_STATE = Path.home() / ".config" / "sketchybar" / "state.json"
+
+DEFAULT_USER_CONFIG: dict[str, Any] = {
+    "hud_enabled": True,
+    "hud_color": "peach",
+    "hud_duration": 1.4,
+    "os_guard_timeout_sec": 4.0,
+    "scratchpad_width_frac": 0.72,
+    "scratchpad_height_frac": 0.72,
+    "default_profile_ratio": 0.56,
+}
+
+YABAI_CONFIG_KEYS = [
+    "layout",
+    "top_padding",
+    "bottom_padding",
+    "left_padding",
+    "right_padding",
+    "window_gap",
+    "split_type",
+    "split_ratio",
+    "auto_balance",
+    "window_animation_duration",
+    "window_shadow",
+    "window_opacity",
+    "active_window_opacity",
+    "normal_window_opacity",
+    "external_bar",
+    "focus_follows_mouse",
+    "mouse_follows_focus",
+    "mouse_modifier",
+]
+
+YABAI_TUNE_PRESETS: dict[str, dict[str, str]] = {
+    "razor": {
+        "top_padding": "2",
+        "bottom_padding": "2",
+        "left_padding": "2",
+        "right_padding": "2",
+        "window_gap": "2",
+        "window_animation_duration": "0.0",
+        "window_shadow": "off",
+        "window_opacity": "off",
+    },
+    "airy": {
+        "top_padding": "10",
+        "bottom_padding": "10",
+        "left_padding": "10",
+        "right_padding": "10",
+        "window_gap": "8",
+        "window_animation_duration": "0.0",
+        "window_shadow": "float",
+        "window_opacity": "off",
+    },
+    "focus": {
+        "top_padding": "4",
+        "bottom_padding": "4",
+        "left_padding": "4",
+        "right_padding": "4",
+        "window_gap": "4",
+        "window_opacity": "on",
+        "active_window_opacity": "1.0",
+        "normal_window_opacity": "0.92",
+    },
+    "presentation": {
+        "top_padding": "0",
+        "bottom_padding": "0",
+        "left_padding": "0",
+        "right_padding": "0",
+        "window_gap": "0",
+        "window_shadow": "off",
+        "window_opacity": "off",
+    },
+}
+
+
+def load_user_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or Path(os.environ.get("YAYA_CONFIG_FILE", str(DEFAULT_CONFIG_FILE))).expanduser()
+    merged = dict(DEFAULT_USER_CONFIG)
+    try:
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            merged.update(data)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return merged
 
 
 class YabaiError(RuntimeError):
@@ -440,11 +528,14 @@ class YabaiWM:
         store: StateStore | None = None,
         barista_state_path: Path | None = None,
         ax_bin: str | None = None,
+        config_path: Path | None = None,
     ):
         self.runner = runner or YabaiRunner()
         self.store = store or StateStore()
         self.barista_state_path = barista_state_path
         self.ax_bin = ax_bin if ax_bin is not None else find_ax_helper()
+        self.config_path = config_path
+        self.user_config = load_user_config(config_path)
 
     # ---- OS-State Safety Gate & Native Visual HUD ----
 
@@ -472,11 +563,14 @@ class YabaiWM:
             pass
         return {"available": False, "safe_to_mutate_spaces": True, "blockers": []}
 
-    def wait_until_safe(self, timeout_sec: float = 4.0) -> dict[str, Any]:
+    def wait_until_safe(self, timeout_sec: float | None = None) -> dict[str, Any]:
         """Defer space/window mutations while Launchpad, Mission Control, Spotlight, or Screen Lock is active."""
         if os.environ.get("YAYA_SKIP_OS_GUARD") == "1" or os.environ.get("YABAI_WM_SKIP_OS_GUARD") == "1":
             return {"safe_to_mutate_spaces": True, "blockers": [], "skipped": True}
-        deadline = time.time() + max(0.0, timeout_sec)
+        eff_timeout = float(
+            timeout_sec if timeout_sec is not None else self.user_config.get("os_guard_timeout_sec", 4.0)
+        )
+        deadline = time.time() + max(0.0, eff_timeout)
         state = self.os_state()
         while not state.get("safe_to_mutate_spaces", True) and time.time() < deadline:
             time.sleep(0.2)
@@ -493,13 +587,20 @@ class YabaiWM:
         label: str,
         mode: str = "banner",
         target: str | None = None,
-        color: str = "peach",
-        duration: float = 1.4,
+        color: str | None = None,
+        duration: float | None = None,
     ) -> dict[str, Any]:
         """Show a non-activating, click-through macOS HUD indicator (banner or target window border)."""
-        if os.environ.get("YAYA_HUD") == "0" or os.environ.get("YABAI_WM_HUD") == "0" or not self.ax_bin:
+        if (
+            os.environ.get("YAYA_HUD") == "0"
+            or os.environ.get("YABAI_WM_HUD") == "0"
+            or not self.user_config.get("hud_enabled", True)
+            or not self.ax_bin
+        ):
             return {"shown": False, "reason": "disabled_or_missing_ax_bin"}
-        cmd = [self.ax_bin, "hud", "--mode", mode, "--label", label, "--color", color, "--duration", str(duration)]
+        eff_color = color or str(self.user_config.get("hud_color", "peach"))
+        eff_dur = float(duration if duration is not None else self.user_config.get("hud_duration", 1.4))
+        cmd = [self.ax_bin, "hud", "--mode", mode, "--label", label, "--color", eff_color, "--duration", str(eff_dur)]
         if mode == "border" and target:
             try:
                 info = self.inspect_window(target)
@@ -520,7 +621,7 @@ class YabaiWM:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            return {"shown": True, "mode": cmd[3], "label": label, "color": color, "duration": duration}
+            return {"shown": True, "mode": cmd[3], "label": label, "color": eff_color, "duration": eff_dur}
         except OSError as exc:
             return {"shown": False, "reason": str(exc)}
 
@@ -542,6 +643,255 @@ class YabaiWM:
                 except YabaiError:
                     pass
         return {"dry_run": dry_run, "removed": leaked}
+
+    # ---- Yabai Config Management (`yaya config`) ----
+
+    def init_user_config(self, force: bool = False) -> dict[str, Any]:
+        path = self.config_path or Path(os.environ.get("YAYA_CONFIG_FILE", str(DEFAULT_CONFIG_FILE))).expanduser()
+        if path.exists() and not force:
+            return {"path": str(path), "created": False, "config": load_user_config(path)}
+        StateStore._atomic_write_json(path, DEFAULT_USER_CONFIG)
+        self.user_config = dict(DEFAULT_USER_CONFIG)
+        return {"path": str(path), "created": True, "config": self.user_config}
+
+    def config_get_all(self, key: str | None = None) -> dict[str, Any]:
+        if key:
+            return {key: self.runner.config_get(key)}
+        return {k: self.runner.config_get(k) for k in YABAI_CONFIG_KEYS}
+
+    def config_set(self, key: str, value: str, space: int | None = None) -> dict[str, Any]:
+        args = ["config"]
+        if space is not None:
+            args += ["--space", str(space)]
+        args += [key, value]
+        self.runner.run(*args)
+        actual = self.runner.config_get(key) if space is None else value
+        return {"key": key, "value": value, "space": space, "actual": actual}
+
+    def config_tune(self, preset: str, dry_run: bool = False) -> dict[str, Any]:
+        if preset not in YABAI_TUNE_PRESETS:
+            raise YabaiError(f"unknown tune preset '{preset}'; choose from {', '.join(sorted(YABAI_TUNE_PRESETS))}")
+        settings = YABAI_TUNE_PRESETS[preset]
+        if not dry_run:
+            for k, v in settings.items():
+                self.runner.run("config", k, v)
+            self.flash_hud(f"yaya tune · {preset}", mode="banner", color="blue", duration=1.0)
+        return {"preset": preset, "dry_run": dry_run, "settings": settings}
+
+    def config_export(self) -> dict[str, Any]:
+        try:
+            signals = self.runner.query("signal", "--list") or []
+        except YabaiError:
+            signals = []
+        return {
+            "version": self.runner.version(),
+            "config": self.config_get_all(),
+            "rules": self.runner.query("rule", "--list") or [],
+            "signals": signals,
+            "user_config": self.user_config,
+        }
+
+    # ---- Smart Window & Space Operations (`yaya win`, `yaya space`) ----
+
+    def win_focus(self, target: str) -> dict[str, Any]:
+        self.wait_until_safe()
+        info = self.inspect_window(target)
+        win = info["window"]
+        wid = str(win["id"])
+        if win["is_minimized"]:
+            self.runner.run("window", wid, "--deminimize")
+        self.runner.run("window", wid, "--focus")
+        return {"focused": win["id"], "app": win["app"], "space": win["space"]}
+
+    def win_summon(self, target: str, layout: str | None = None) -> dict[str, Any]:
+        self.wait_until_safe()
+        scene = self.build_scene()
+        focused_spaces = [s for s in scene["spaces"] if s["has_focus"]]
+        if not focused_spaces:
+            raise YabaiError("could not determine focused space")
+        cur_space = int(focused_spaces[0]["index"])
+        info = self.inspect_window(target)
+        win = info["window"]
+        wid = str(win["id"])
+        if win["is_minimized"]:
+            self.runner.run("window", wid, "--deminimize")
+        if win["space"] != cur_space:
+            self.runner.run("window", wid, "--space", str(cur_space))
+        self.runner.run("window", wid, "--focus")
+        if layout in ("center", "side-by-side"):
+            self.arrange(
+                preset=layout,
+                space=cur_space,
+                window_ids=[win["id"]] if layout == "center" else None,
+                allow_occupied=True,
+                verify=False,
+            )
+        return {"summoned": win["id"], "app": win["app"], "to_space": cur_space, "layout": layout}
+
+    def win_scratchpad(
+        self,
+        app_regex: str,
+        width_frac: float | None = None,
+        height_frac: float | None = None,
+    ) -> dict[str, Any]:
+        """Toggle any app as a floating centered scratchpad on the active Space."""
+        self.wait_until_safe()
+        scene = self.build_scene()
+        focused_spaces = [s for s in scene["spaces"] if s["has_focus"]]
+        if not focused_spaces:
+            raise YabaiError("could not determine focused space")
+        cur_space = int(focused_spaces[0]["index"])
+        pat = re.compile(app_regex, re.IGNORECASE)
+        matches = [w for w in scene["windows"] if pat.search(w["app"]) or pat.search(w["title"])]
+        if not matches:
+            raise YabaiError(f"no window matching scratchpad '{app_regex}'")
+        win = matches[0]
+        wid = str(win["id"])
+
+        # If currently focused on this Space -> stash (minimize)
+        if win["space"] == cur_space and win["has_focus"] and not win["is_minimized"]:
+            self.runner.run("window", wid, "--minimize")
+            return {"action": "stashed", "window_id": win["id"], "app": win["app"]}
+
+        # Otherwise summon, float, center, and focus
+        if win["is_minimized"]:
+            self.runner.run("window", wid, "--deminimize")
+        if win["space"] != cur_space:
+            self.runner.run("window", wid, "--space", str(cur_space))
+        if not win["is_floating"]:
+            self.runner.run("window", wid, "--toggle", "float")
+        wf = float(width_frac if width_frac is not None else self.user_config.get("scratchpad_width_frac", 0.72))
+        hf = float(height_frac if height_frac is not None else self.user_config.get("scratchpad_height_frac", 0.72))
+        self.arrange(
+            preset="center",
+            space=cur_space,
+            window_ids=[win["id"]],
+            width_frac=wf,
+            height_frac=hf,
+            allow_occupied=True,
+            verify=False,
+        )
+        self.runner.run("window", wid, "--focus")
+        return {"action": "shown", "window_id": win["id"], "app": win["app"], "space": cur_space}
+
+    def win_swap(self, direction: str) -> dict[str, Any]:
+        if direction not in ("west", "east", "north", "south", "recent"):
+            raise YabaiError(f"invalid swap direction: {direction}")
+        self.runner.run("window", "--swap", direction)
+        return {"swapped": direction}
+
+    def win_nudge(self, direction: str, step: int = 60, target: str | None = None) -> dict[str, Any]:
+        deltas = {"left": (-step, 0), "right": (step, 0), "up": (0, -step), "down": (0, step)}
+        if direction not in deltas:
+            raise YabaiError(f"invalid nudge direction: {direction}")
+        dx, dy = deltas[direction]
+        args = ["window"]
+        if target:
+            wid = self.inspect_window(target)["window"]["id"]
+            args.append(str(wid))
+        args += ["--move", f"rel:{dx}:{dy}"]
+        self.runner.run(*args)
+        return {"nudged": direction, "dx": dx, "dy": dy, "target": target or "focused"}
+
+    def space_switch(self, target: str) -> dict[str, Any]:
+        """Switch Space by index, label, or selector (next|prev|recent|first|last) with OS-shell guard."""
+        self.wait_until_safe()
+        if target in ("next", "prev", "recent", "first", "last") or target.isdecimal():
+            self.runner.run("space", "--focus", target)
+            return {"switched_to": target}
+        spaces = self.runner.query("query", "--spaces") or []
+        for s in spaces:
+            if str(s.get("label", "")).lower() == target.lower():
+                idx = str(s["index"])
+                self.runner.run("space", "--focus", idx)
+                return {"switched_to": int(idx), "label": s.get("label")}
+        raise YabaiError(f"no space with index or label '{target}'")
+
+    def space_clean(self, dry_run: bool = False) -> dict[str, Any]:
+        """Safely destroy empty, non-visible, non-fullscreen, Barista-unlocked, unleased Spaces."""
+        self.wait_until_safe()
+        scene = self.build_scene()
+        # Count spaces per display so we never destroy the last Space on a display
+        per_display: dict[int, int] = {}
+        for s in scene["spaces"]:
+            per_display[s["display"]] = per_display.get(s["display"], 0) + 1
+
+        # Destroy from highest index downward so indices don't shift under us
+        candidates = sorted(
+            [s for s in scene["spaces"] if s["eligible_for_sandbox"]],
+            key=lambda s: s["index"],
+            reverse=True,
+        )
+        destroyed = []
+        for sp in candidates:
+            d = sp["display"]
+            if per_display.get(d, 0) <= 1:
+                continue
+            per_display[d] -= 1
+            destroyed.append({"index": sp["index"], "uuid": sp["uuid"], "display": d})
+            if not dry_run:
+                self.runner.run("space", str(sp["index"]), "--destroy")
+        return {"dry_run": dry_run, "destroyed": destroyed}
+
+    # ---- Multi-Harness MCP Wiring (`yaya wire`) ----
+
+    @staticmethod
+    def wire_harnesses(targets: list[str], dry_run: bool = False) -> dict[str, Any]:
+        """Idempotently register the slim 4-tool `yaya` MCP server across Cursor, Claude, and Codex."""
+        mcp_script = str(Path(__file__).resolve().parent / "mcp_server.py")
+        py_bin = shutil.which("python3") or "/opt/homebrew/bin/python3"
+        results: dict[str, Any] = {}
+
+        def _backup(path: Path) -> None:
+            if path.exists() and not dry_run:
+                bak = path.with_name(path.name + ".bak-yaya")
+                shutil.copy2(path, bak)
+
+        for t in targets:
+            t = t.strip().lower()
+            if t == "cursor":
+                p = Path.home() / ".cursor" / "mcp.json"
+                data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+                servers = data.setdefault("mcpServers", {})
+                servers.pop("yabai-wm", None)
+                servers["yaya"] = {"command": py_bin, "args": [mcp_script]}
+                if not dry_run:
+                    _backup(p)
+                    StateStore._atomic_write_json(p, data)
+                results["cursor"] = {"path": str(p), "status": "wired" if not dry_run else "would_wire"}
+
+            elif t == "claude":
+                p = Path.home() / ".claude" / "settings.json"
+                data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+                servers = data.setdefault("mcpServers", {})
+                servers.pop("yabai-wm", None)
+                servers["yaya"] = {"command": py_bin, "args": [mcp_script]}
+                if not dry_run:
+                    _backup(p)
+                    StateStore._atomic_write_json(p, data)
+                results["claude"] = {"path": str(p), "status": "wired" if not dry_run else "would_wire"}
+
+            elif t == "codex":
+                p = Path.home() / ".codex" / "config.toml"
+                text = p.read_text(encoding="utf-8") if p.exists() else ""
+                block = (
+                    "\n[mcp_servers.yaya]\n"
+                    "enabled = true\n"
+                    f'command = "{py_bin}"\n'
+                    f'args = ["{mcp_script}"]\n'
+                )
+                if "[mcp_servers.yaya]" in text:
+                    results["codex"] = {"path": str(p), "status": "already_wired"}
+                else:
+                    if not dry_run:
+                        _backup(p)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(text.rstrip() + "\n" + block, encoding="utf-8")
+                    results["codex"] = {"path": str(p), "status": "wired" if not dry_run else "would_wire"}
+            else:
+                results[t] = {"error": f"unknown target '{t}' (supported: cursor, claude, codex)"}
+
+        return {"dry_run": dry_run, "mcp_script": mcp_script, "results": results}
 
     # ---- Config & Geometry ----
 
@@ -2461,8 +2811,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_snr.add_argument("name")
     p_snr.add_argument("--dry-run", action="store_true")
 
+    # init-config
+    p_ic = sub.add_parser("init-config", help="create default ~/.config/yaya/config.json")
+    p_ic.add_argument("--force", action="store_true", help="overwrite existing config file")
+
+    # config (yabai config get/set/tune/export)
+    p_cfg = sub.add_parser("config", help="inspect, mutate, tune, or export live yabai configuration")
+    cfg_sub = p_cfg.add_subparsers(dest="cfg_cmd", required=True)
+    p_cfgg = cfg_sub.add_parser("get", help="get live yabai config value(s)")
+    p_cfgg.add_argument("key", nargs="?", help="specific yabai config key (omit for curated summary)")
+    p_cfgs = cfg_sub.add_parser("set", help="set a yabai config key globally or on a specific space")
+    p_cfgs.add_argument("key")
+    p_cfgs.add_argument("value")
+    p_cfgs.add_argument("--space", type=int, help="optional space index for per-space config")
+    p_cfgt = cfg_sub.add_parser("tune", help="apply an ergonomic padding/gap/opacity preset")
+    p_cfgt.add_argument("preset", choices=sorted(YABAI_TUNE_PRESETS.keys()))
+    p_cfgt.add_argument("--dry-run", action="store_true")
+    cfg_sub.add_parser("export", help="export live yabai config, rules, signals, and yaya user config as JSON")
+
+    # win (smart window operations)
+    p_win = sub.add_parser("win", help="smart window operations (focus, summon, scratchpad, swap, nudge)")
+    win_sub = p_win.add_subparsers(dest="win_cmd", required=True)
+    p_wfoc = win_sub.add_parser("focus", help="unminimize and focus window by ID or app/title regex")
+    p_wfoc.add_argument("target")
+    p_wsum = win_sub.add_parser("summon", help="pull window onto active space and focus it")
+    p_wsum.add_argument("target")
+    p_wsum.add_argument("--layout", choices=["center", "side-by-side"], help="optional post-summon placement")
+    p_wscr = win_sub.add_parser("scratchpad", help="toggle any app as a centered floating scratchpad")
+    p_wscr.add_argument("app_regex", help="app or title regex")
+    p_wscr.add_argument("--width-frac", type=float)
+    p_wscr.add_argument("--height-frac", type=float)
+    p_wswp = win_sub.add_parser("swap", help="swap focused window in a direction")
+    p_wswp.add_argument("direction", choices=["west", "east", "north", "south", "recent"])
+    p_wnud = win_sub.add_parser("nudge", help="move floating window by relative pixel delta")
+    p_wnud.add_argument("direction", choices=["left", "right", "up", "down"])
+    p_wnud.add_argument("--step", type=int, default=60)
+    p_wnud.add_argument("--target", help="optional window ID or regex (default: focused)")
+
+    # space (smart space operations)
+    p_sp = sub.add_parser("space", help="smart space operations (switch by index/label, clean empty spaces)")
+    sp_sub = p_sp.add_subparsers(dest="sp_cmd", required=True)
+    p_spsw = sp_sub.add_parser("switch", help="switch space by index, label, or next|prev|recent|first|last")
+    p_spsw.add_argument("target")
+    p_spcl = sp_sub.add_parser("clean", help="safely destroy empty, non-visible, unlocked, unleased spaces")
+    p_spcl.add_argument("--dry-run", action="store_true")
+
+    # wire (multi-harness MCP wiring)
+    p_wire = sub.add_parser("wire", help="idempotently wire yaya MCP across Cursor, Claude, and Codex (with backups)")
+    p_wire.add_argument("--targets", default="cursor,claude,codex", help="comma-separated list: cursor,claude,codex")
+    p_wire.add_argument("--dry-run", action="store_true")
+
     # rules
-    p_ru = sub.add_parser("rules", help="manage scoped agent-wm-* yabai rules")
+    p_ru = sub.add_parser("rules", help="manage scoped yaya-* yabai rules")
     ru_sub = p_ru.add_subparsers(dest="ru_cmd", required=True)
     p_rul = ru_sub.add_parser("list", help="list yabai rules")
     p_rul.add_argument("--agent-only", action="store_true")
@@ -2654,6 +3054,45 @@ def main(argv: list[str] | None = None) -> int:
                 res = wm.snapshot_diff(args.name)
             elif args.sn_cmd == "restore":
                 res = wm.snapshot_restore(args.name, dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "init-config":
+            res = wm.init_user_config(force=args.force)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "config":
+            if args.cfg_cmd == "get":
+                res = wm.config_get_all(key=args.key)
+            elif args.cfg_cmd == "set":
+                res = wm.config_set(args.key, args.value, space=args.space)
+            elif args.cfg_cmd == "tune":
+                res = wm.config_tune(args.preset, dry_run=args.dry_run)
+            elif args.cfg_cmd == "export":
+                res = wm.config_export()
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "win":
+            if args.win_cmd == "focus":
+                res = wm.win_focus(args.target)
+            elif args.win_cmd == "summon":
+                res = wm.win_summon(args.target, layout=args.layout)
+            elif args.win_cmd == "scratchpad":
+                res = wm.win_scratchpad(
+                    args.app_regex,
+                    width_frac=args.width_frac,
+                    height_frac=args.height_frac,
+                )
+            elif args.win_cmd == "swap":
+                res = wm.win_swap(args.direction)
+            elif args.win_cmd == "nudge":
+                res = wm.win_nudge(args.direction, step=args.step, target=args.target)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "space":
+            if args.sp_cmd == "switch":
+                res = wm.space_switch(args.target)
+            elif args.sp_cmd == "clean":
+                res = wm.space_clean(dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "wire":
+            targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+            res = wm.wire_harnesses(targets=targets, dry_run=args.dry_run)
             print(json.dumps(res, indent=2))
         elif args.cmd == "rules":
             if args.ru_cmd == "list":
