@@ -33,14 +33,14 @@ def _props(spec: str, enums: dict[str, list[str]] | None = None) -> dict[str, An
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "yaya_observe",
-        "description": "Inspect scene/window/toolkit/config, dump AX tree, capture window (SCK/legacy), or run Vision+AX Set-of-Mark.",
+        "description": "Inspect scene/window/toolkit/config/audit, dump AX tree, capture window (SCK/legacy), or run Vision+AX Set-of-Mark.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": _props(
-                "s:mode,target,query,out_path,diff_against,backend,ocr,roi i:space,max_nodes,max_width,max_depth b:interactive_only,prime_ax,verbose",
+                "s:mode,target,query,out_path,diff_against,backend,ocr,roi i:space,max_nodes,max_width,max_depth b:interactive_only,prime_ax,no_ax,verbose",
                 {
-                    "mode": ["scene", "window", "doctor", "os_state", "config", "toolkit", "ax_tree", "capture", "som"],
+                    "mode": ["scene", "window", "doctor", "os_state", "config", "toolkit", "ax_tree", "capture", "som", "audit_tail"],
                     "backend": ["auto", "sck", "legacy"],
                     "ocr": ["fast", "accurate"],
                 },
@@ -95,12 +95,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "yaya_act",
-        "description": "Policy-gated AX/tiered input, tri-signal verification, macros, signal wait, HUD, and window/Space control.",
+        "description": "Policy-gated AX/tiered input (with closed-loop verify), macros, signal wait, HUD, and window/Space control.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": _props(
-                "s:action,target,label,hud_mode,color,role,title_regex,identifier,ax_op,op,tier,value,before_path,roi,expect,event,app_regex,snapshot,flags,name,review_sha256 i:wait_ms,window_id,index,keycode,mark n:duration,min_delta_pct,timeout_sec,x,y b:prime_ax,foreground,confirm_destructive,dry_run,stop",
+                "s:action,target,label,hud_mode,color,role,title_regex,identifier,ax_op,op,tier,value,before_path,roi,expect,event,app_regex,snapshot,flags,key_name,name,review_sha256 i:wait_ms,window_id,index,keycode,mark,dx,dy n:duration,min_delta_pct,timeout_sec,x,y b:prime_ax,foreground,confirm_destructive,verify,dry_run,stop",
                 {
                     "action": [
                         "ax_action", "input", "assert_changed", "wait_for", "hud",
@@ -110,7 +110,7 @@ TOOLS: list[dict[str, Any]] = [
                     "hud_mode": ["banner", "border"],
                     "color": ["peach", "green", "blue", "red"],
                     "tier": ["auto", "ax", "window", "focusAssisted", "global"],
-                    "op": ["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "key"],
+                    "op": ["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "rightClick", "scroll", "key", "type"],
                     "event": ["window-created", "title-change", "dialog", "window-destroyed"],
                 },
             ),
@@ -201,9 +201,13 @@ def dispatch_tool(wm: YabaiWM, name: str, args: dict[str, Any]) -> Any:
                 out_path=args.get("out_path"),
                 ocr=str(args.get("ocr", "fast")),
                 prime_ax=bool(args.get("prime_ax", False)),
+                no_ax=bool(args.get("no_ax", False)),
+                query=args.get("query"),
                 backend=str(args.get("backend", "auto")),
                 max_width=args.get("max_width"),
             )
+        if mode == "audit_tail":
+            return wm.audit_tail(n=int(args.get("max_nodes", 20)))
         raise ValueError(f"unsupported observe mode: {mode}")
 
     if name == "yaya_sandbox":
@@ -328,11 +332,17 @@ def dispatch_tool(wm: YabaiWM, name: str, args: dict[str, Any]) -> Any:
                 mark=args.get("mark"),
                 x=args.get("x"),
                 y=args.get("y"),
+                dx=args.get("dx"),
+                dy=args.get("dy"),
                 keycode=args.get("keycode"),
+                key_name=args.get("key_name"),
                 flags=args.get("flags"),
                 foreground=bool(args.get("foreground", False)),
                 confirm_destructive=bool(args.get("confirm_destructive", False)),
                 prime_ax=bool(args.get("prime_ax", False)),
+                verify=bool(args.get("verify", False)),
+                wait_ms=int(args.get("wait_ms", 250)),
+                expect=args.get("expect"),
             )
         if action == "assert_changed":
             return wm.assert_changed(

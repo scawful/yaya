@@ -452,7 +452,19 @@ func collectAXMarks(root: AXUIElement, frame: CGRect) -> [SoMMark] {
       ?? (node["value"] as? String)
       ?? (node["identifier"] as? String)
       ?? ""
-    marks.append(SoMMark(src: "ax", role: role, text: label, box: box))
+    // Deduplicate nested AX nodes with same role and near-identical bounding box (IoU >= 0.85)
+    let boxArea = box.width * box.height
+    let dupAX = marks.contains { m in
+      guard m.role == role else { return false }
+      let hit = box.intersection(m.box)
+      if hit.isEmpty { return false }
+      let inter = hit.width * hit.height
+      let unionArea = boxArea + m.box.width * m.box.height - inter
+      return (inter / max(1.0, unionArea)) >= 0.85
+    }
+    if !dupAX {
+      marks.append(SoMMark(src: "ax", role: role, text: label, box: box))
+    }
   }
   return marks
 }
@@ -465,11 +477,22 @@ func runSoM(
   widthPt: Double?,
   heightPt: Double?,
   accurate: Bool,
-  primeAX: Bool
+  primeAX: Bool,
+  noAX: Bool,
+  queryPattern: String?
 ) {
   guard let image = loadCGImage(path: imagePath) else {
     JSONOut.fail("failed to load image for som: \(imagePath)")
   }
+  var queryRegex: NSRegularExpression? = nil
+  if let qp = queryPattern, !qp.isEmpty {
+    do {
+      queryRegex = try NSRegularExpression(pattern: qp, options: [.caseInsensitive])
+    } catch {
+      JSONOut.fail("invalid --query regex: \(error.localizedDescription)")
+    }
+  }
+
   var axMarks: [SoMMark] = []
   var axAvailable = false
   var primeLog: [String: Int32] = [:]
@@ -478,7 +501,7 @@ func runSoM(
     height: heightPt ?? Double(image.height)
   )
 
-  if AXIsProcessTrusted() {
+  if !noAX && AXIsProcessTrusted() {
     withAXPrime(pid: pid, enabled: primeAX, log: &primeLog) {
       if let (root, frame, _) = resolveRootElement(pid: pid, windowID: wid, strict: wid != nil) {
         if frame.width > 0 && frame.height > 0 {
@@ -531,6 +554,13 @@ func runSoM(
     }
   }
 
+  if let rx = queryRegex {
+    marks = marks.filter { m in
+      let hay = "\(m.role) \(m.text)"
+      return rx.firstMatch(in: hay, options: [], range: NSRange(hay.startIndex..<hay.endIndex, in: hay)) != nil
+    }
+  }
+
   marks.sort {
     if abs($0.box.minY - $1.box.minY) > 4.0 { return $0.box.minY < $1.box.minY }
     if abs($0.box.minX - $1.box.minX) > 1.0 { return $0.box.minX < $1.box.minX }
@@ -556,12 +586,12 @@ func runSoM(
     .foregroundColor: CGColor(gray: 1.0, alpha: 1.0),
   ]
 
+  var placedBadges: [CGRect] = []
   var elements: [[String: Any]] = []
   for (idx, mark) in marks.enumerated() {
     let id = idx + 1
     let r = mark.box
 
-    // Subtle highlight box (CoreGraphics bottom-left coords)
     let boxRectPx = CGRect(
       x: r.minX * sx,
       y: pxH - r.maxY * sy,
@@ -578,12 +608,39 @@ func runSoM(
     let line = CTLineCreateWithAttributedString(NSAttributedString(string: "[\(id)]", attributes: attrs))
     let tagW = ceil(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))) + 6.0
     let tagH = ceil(CTFontGetAscent(font) + CTFontGetDescent(font)) + 4.0
-    let left = max(0, min(pxW - tagW, round(r.minX * sx)))
-    let bottom = max(0, min(pxH - tagH, round(pxH - r.minY * sy - tagH)))
+
+    // Candidate badge corners (CoreGraphics bottom-left) to avoid overlapping prior badges
+    let candidates: [CGPoint] = [
+      CGPoint(x: r.minX * sx, y: pxH - r.minY * sy - tagH),
+      CGPoint(x: r.maxX * sx - tagW, y: pxH - r.minY * sy - tagH),
+      CGPoint(x: r.minX * sx, y: pxH - r.maxY * sy),
+      CGPoint(x: r.maxX * sx - tagW, y: pxH - r.maxY * sy),
+      CGPoint(x: r.minX * sx, y: pxH - r.minY * sy + 2.0),
+      CGPoint(x: r.minX * sx, y: pxH - r.maxY * sy - tagH - 2.0),
+    ]
+    var chosen = CGRect(
+      x: max(0, min(pxW - tagW, round(candidates[0].x))),
+      y: max(0, min(pxH - tagH, round(candidates[0].y))),
+      width: tagW,
+      height: tagH
+    )
+    for pt in candidates {
+      let cand = CGRect(
+        x: max(0, min(pxW - tagW, round(pt.x))),
+        y: max(0, min(pxH - tagH, round(pt.y))),
+        width: tagW,
+        height: tagH
+      )
+      if !placedBadges.contains(where: { $0.intersects(cand) }) {
+        chosen = cand
+        break
+      }
+    }
+    placedBadges.append(chosen)
 
     ctx.setFillColor(CGColor(gray: 0.08, alpha: 0.92))
-    ctx.fill(CGRect(x: left, y: bottom, width: tagW, height: tagH))
-    ctx.textPosition = CGPoint(x: left + 3.0, y: bottom + 2.0 + ceil(CTFontGetDescent(font)))
+    ctx.fill(chosen)
+    ctx.textPosition = CGPoint(x: chosen.minX + 3.0, y: chosen.minY + 2.0 + ceil(CTFontGetDescent(font)))
     CTLineDraw(line, ctx)
 
     elements.append([
@@ -650,7 +707,17 @@ func classifyToolkit(pid: pid_t) -> [String: Any] {
     hasAsar = FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Resources/app.asar").path)
   }
 
-  let clue = (frameworks + [execPath, bundleID, principal]).joined(separator: " ").lowercased()
+  // Zero-subprocess Mach-O header sniff for unbundled binaries (e.g. dev SDL2/ImGui or standalone AppKit tools)
+  var headerClues = ""
+  if frameworks.isEmpty && !execPath.isEmpty,
+     let fh = FileHandle(forReadingAtPath: execPath) {
+    defer { try? fh.close() }
+    if let head = try? fh.read(upToCount: 65536), !head.isEmpty {
+      headerClues = String(decoding: head, as: UTF8.self)
+    }
+  }
+
+  let clue = (frameworks + [execPath, bundleID, principal, headerClues]).joined(separator: " ").lowercased()
   let toolkit: String
   if hasAsar || clue.contains("electron framework") || clue.contains("electronapplication") {
     toolkit = "electron"
@@ -666,7 +733,7 @@ func classifyToolkit(pid: pid_t) -> [String: Any] {
     toolkit = "qt"
   } else if clue.contains("libjvm") || clue.contains("javaapplauncher") || execPath.lowercased().hasSuffix("/java") {
     toolkit = "java"
-  } else if clue.contains("nsapplication") || clue.contains("swiftui") || bundleID.hasPrefix("com.apple.") {
+  } else if clue.contains("nsapplication") || clue.contains("swiftui") || clue.contains("appkit.framework") || bundleID.hasPrefix("com.apple.") {
     toolkit = "native"
   } else {
     toolkit = "unknown"
@@ -713,6 +780,19 @@ func parseEventFlags(_ raw: String?) -> CGEventFlags {
   return flags
 }
 
+let namedKeycodes: [String: Int] = [
+  "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+  "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+  "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+  "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36,
+  "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
+  "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "backspace": 51,
+  "escape": 53, "esc": 53, "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100,
+  "f9": 101, "f11": 103, "f10": 109, "f12": 111, "home": 115, "pageup": 116,
+  "forwarddelete": 117, "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "f1": 122,
+  "left": 123, "right": 124, "down": 125, "up": 126,
+]
+
 func runInput(
   pid: pid_t,
   wid: CGWindowID,
@@ -721,6 +801,10 @@ func runInput(
   xOpt: Double?,
   yOpt: Double?,
   keycodeOpt: Int?,
+  keyNameOpt: String?,
+  textOpt: String?,
+  dxOpt: Int32?,
+  dyOpt: Int32?,
   flagsRaw: String?,
   foreground: Bool,
   winX: Double?,
@@ -738,7 +822,7 @@ func runInput(
   if tierReq == "auto" {
     if toolkit == "electron" || toolkit == "chromium" {
       tier = "focusAssisted"
-    } else if setWinLoc != nil || op == "key" {
+    } else if setWinLoc != nil || op == "key" || op == "type" {
       tier = "window"
     } else {
       tier = "focusAssisted"
@@ -774,7 +858,6 @@ func runInput(
   }
 
   if tier == "focusAssisted" {
-    // Conservative verification: require target window to already be the app's focused window without stealing focus
     if AXIsProcessTrusted() {
       let app = AXUIElementCreateApplication(pid)
       var fwRef: CFTypeRef?
@@ -796,7 +879,7 @@ func runInput(
         }
       }
     }
-    if (toolkit == "electron" || toolkit == "chromium") && op != "key" {
+    if (toolkit == "electron" || toolkit == "chromium") && op != "key" && op != "type" {
       JSONOut.printJSON([
         "ok": false,
         "attempted": false,
@@ -819,8 +902,9 @@ func runInput(
   var events: [CGEvent] = []
 
   if op == "key" {
-    guard let kc = keycodeOpt, kc >= 0, kc <= 255 else {
-      JSONOut.fail("valid --keycode (0..255) required for op=key")
+    let resolvedKC = keycodeOpt ?? keyNameOpt.flatMap { namedKeycodes[$0.lowercased()] }
+    guard let kc = resolvedKC, kc >= 0, kc <= 255 else {
+      JSONOut.fail("valid --keycode (0..255) or --key name required for op=key")
     }
     for down in [true, false] {
       guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kc), keyDown: down) else {
@@ -832,7 +916,43 @@ func runInput(
       ev.flags = flags
       events.append(ev)
     }
-  } else if op == "click" || op == "doubleClick" {
+  } else if op == "type" {
+    guard let text = textOpt, !text.isEmpty else {
+      JSONOut.fail("--text required for op=type")
+    }
+    let units = Array(text.utf16)
+    var pos = 0
+    while pos < units.count {
+      let end = min(pos + 16, units.count)
+      var chunk = Array(units[pos..<end])
+      for down in [true, false] {
+        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else {
+          JSONOut.fail("failed to create unicode keyboard CGEvent")
+        }
+        ev.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+        if !useGlobal {
+          ev.setIntegerValueField(field51, value: Int64(wid))
+        }
+        events.append(ev)
+      }
+      pos = end
+    }
+  } else if op == "scroll" {
+    let dy = dyOpt ?? -120
+    let dx = dxOpt ?? 0
+    guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+      JSONOut.fail("failed to create scroll CGEvent")
+    }
+    if let lx = xOpt, let ly = yOpt, lx.isFinite, ly.isFinite {
+      ev.location = CGPoint(x: (winX ?? 0.0) + lx, y: (winY ?? 0.0) + ly)
+      if !useGlobal { setWinLoc?(ev, CGPoint(x: lx, y: ly)) }
+    }
+    if !useGlobal {
+      ev.setIntegerValueField(field51, value: Int64(wid))
+    }
+    ev.flags = flags
+    events.append(ev)
+  } else if op == "click" || op == "doubleClick" || op == "rightClick" {
     guard let lx = xOpt, let ly = yOpt, lx.isFinite, ly.isFinite else {
       JSONOut.fail("finite --x and --y required for op=\(op)")
     }
@@ -863,13 +983,17 @@ func runInput(
     let screenPt = CGPoint(x: (winX ?? 0.0) + lx, y: (winY ?? 0.0) + ly)
     let localPt = CGPoint(x: lx, y: ly)
     let clicks = (op == "doubleClick") ? 2 : 1
+    let isRight = (op == "rightClick")
     for clickState in 1...clicks {
       for down in [true, false] {
+        let mType: CGEventType = isRight
+          ? (down ? .rightMouseDown : .rightMouseUp)
+          : (down ? .leftMouseDown : .leftMouseUp)
         guard let ev = CGEvent(
           mouseEventSource: nil,
-          mouseType: down ? .leftMouseDown : .leftMouseUp,
+          mouseType: mType,
           mouseCursorPosition: screenPt,
-          mouseButton: .left
+          mouseButton: isRight ? .right : .left
         ) else {
           JSONOut.fail("failed to create mouse CGEvent")
         }
@@ -887,7 +1011,8 @@ func runInput(
   }
 
   for (idx, ev) in events.enumerated() {
-    if idx == 2 { usleep(60_000) }
+    if op == "doubleClick" && idx == 2 { usleep(60_000) }
+    if op == "type" && idx > 0 && idx % 2 == 0 { usleep(8_000) }
     ev.timestamp = DispatchTime.now().uptimeNanoseconds
     if useGlobal {
       ev.post(tap: .cghidEventTap)
@@ -1435,32 +1560,38 @@ case "som":
   guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),
         let imgPath = argValue(args, "--image"),
         let outPath = argValue(args, "--out") else {
-    JSONOut.fail("usage: yaya-ax som --pid <pid> [--window-id <wid>] --image <in.png> --out <out.png> [--width-pt W --height-pt H] [--ocr fast|accurate] [--prime-ax]")
+    JSONOut.fail("usage: yaya-ax som --pid <pid> [--window-id <wid>] --image <in.png> --out <out.png> [--width-pt W --height-pt H] [--ocr fast|accurate] [--prime-ax] [--no-ax] [--query regex]")
   }
   let wid = argValue(args, "--window-id").flatMap { UInt32($0) }
   let wPt = argValue(args, "--width-pt").flatMap { Double($0) }
   let hPt = argValue(args, "--height-pt").flatMap { Double($0) }
   let accurate = (argValue(args, "--ocr") ?? "fast") == "accurate"
   let primeAX = args.contains("--prime-ax")
-  runSoM(pid: pid, wid: wid, imagePath: imgPath, outPath: outPath, widthPt: wPt, heightPt: hPt, accurate: accurate, primeAX: primeAX)
+  let noAX = args.contains("--no-ax")
+  let queryPat = argValue(args, "--query")
+  runSoM(pid: pid, wid: wid, imagePath: imgPath, outPath: outPath, widthPt: wPt, heightPt: hPt, accurate: accurate, primeAX: primeAX, noAX: noAX, queryPattern: queryPat)
 
 case "input":
   guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),
         let widStr = argValue(args, "--window-id"), let wid = UInt32(widStr),
         let op = argValue(args, "--op") else {
-    JSONOut.fail("usage: yaya-ax input --pid <pid> --window-id <wid> --op <click|doubleClick|key> [--tier auto|window|focusAssisted|global] [--x X --y Y] [--keycode K] [--flags cmd,shift] [--foreground]")
+    JSONOut.fail("usage: yaya-ax input --pid <pid> --window-id <wid> --op <click|doubleClick|rightClick|scroll|key|type> [--tier auto|window|focusAssisted|global] [--x X --y Y] [--dx DX --dy DY] [--keycode K|--key name] [--text str] [--flags cmd,shift] [--foreground]")
   }
   let tier = argValue(args, "--tier") ?? "auto"
   let xOpt = argValue(args, "--x").flatMap { Double($0) }
   let yOpt = argValue(args, "--y").flatMap { Double($0) }
   let kcOpt = argValue(args, "--keycode").flatMap { Int($0) }
+  let keyNameOpt = argValue(args, "--key")
+  let textOpt = argValue(args, "--text")
+  let dxOpt = argValue(args, "--dx").flatMap { Int32($0) }
+  let dyOpt = argValue(args, "--dy").flatMap { Int32($0) }
   let flagsRaw = argValue(args, "--flags")
   let fg = args.contains("--foreground")
   let winX = argValue(args, "--win-x").flatMap { Double($0) }
   let winY = argValue(args, "--win-y").flatMap { Double($0) }
   let winW = argValue(args, "--win-w").flatMap { Double($0) }
   let winH = argValue(args, "--win-h").flatMap { Double($0) }
-  runInput(pid: pid, wid: wid, op: op, tierReq: tier, xOpt: xOpt, yOpt: yOpt, keycodeOpt: kcOpt, flagsRaw: flagsRaw, foreground: fg, winX: winX, winY: winY, winW: winW, winH: winH)
+  runInput(pid: pid, wid: wid, op: op, tierReq: tier, xOpt: xOpt, yOpt: yOpt, keycodeOpt: kcOpt, keyNameOpt: keyNameOpt, textOpt: textOpt, dxOpt: dxOpt, dyOpt: dyOpt, flagsRaw: flagsRaw, foreground: fg, winX: winX, winY: winY, winW: winW, winH: winH)
 
 case "capture":
   guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),

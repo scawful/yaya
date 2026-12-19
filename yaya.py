@@ -1596,6 +1596,8 @@ class YabaiWM:
         out_path: str | Path | None = None,
         ocr: str = "fast",
         prime_ax: bool = False,
+        no_ax: bool = False,
+        query: str | None = None,
         backend: str = "auto",
         max_width: int | None = None,
     ) -> dict[str, Any]:
@@ -1631,6 +1633,10 @@ class YabaiWM:
         ]
         if prime_ax:
             cmd.append("--prime-ax")
+        if no_ax:
+            cmd.append("--no-ax")
+        if query:
+            cmd += ["--query", query]
 
         proc = subprocess.run(cmd, text=True, capture_output=True, timeout=15.0, check=False)
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -2004,6 +2010,41 @@ class YabaiWM:
         finally:
             self.store.clear_activity()
 
+    def audit_tail(self, n: int = 20) -> list[dict[str, Any]]:
+        """Read the last N records from the append-only audit journal."""
+        if not self.store.audit_path.exists():
+            return []
+        lines = [ln for ln in self.store.audit_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        out = []
+        for ln in lines[-max(1, n):]:
+            try:
+                out.append(json.loads(ln))
+            except json.JSONDecodeError:
+                continue
+        return out
+
+    @staticmethod
+    def _derive_auto_roi(frame: dict[str, Any], elem: dict[str, Any], x: float | None, y: float | None) -> str | None:
+        w = max(1.0, float(frame.get("w", 0)))
+        h = max(1.0, float(frame.get("h", 0)))
+        if w <= 1.0 or h <= 1.0:
+            return None
+        pad = 16.0
+        bbox = elem.get("bbox")
+        if isinstance(bbox, list) and len(bbox) == 4:
+            rx, ry, rw, rh = [float(v) for v in bbox]
+        elif x is not None and y is not None:
+            rx, ry, rw, rh = float(x) - 32.0, float(y) - 24.0, 64.0, 48.0
+        else:
+            return None
+        x0 = max(0.0, rx - pad)
+        y0 = max(0.0, ry - pad)
+        x1 = min(w, rx + rw + pad)
+        y1 = min(h, ry + rh + pad)
+        if x1 - x0 < 4.0 or y1 - y0 < 4.0:
+            return None
+        return f"norm:{round(x0 / w, 4)},{round(y0 / h, 4)},{round((x1 - x0) / w, 4)},{round((y1 - y0) / h, 4)}"
+
     def input_action(
         self,
         target: str,
@@ -2019,17 +2060,50 @@ class YabaiWM:
         mark: int | None = None,
         x: float | None = None,
         y: float | None = None,
+        dx: int | None = None,
+        dy: int | None = None,
         keycode: int | None = None,
+        key_name: str | None = None,
         flags: str | None = None,
         foreground: bool = False,
         confirm_destructive: bool = False,
         prime_ax: bool = False,
+        verify: bool = False,
+        wait_ms: int = 250,
+        expect: str | None = None,
     ) -> dict[str, Any]:
-        """Unified 4-tier input router (`ax` -> `window` -> `focusAssisted` -> explicit `global`)."""
+        """Unified closed-loop 4-tier input router (`ax` -> `window` -> `focusAssisted` -> explicit `global`)."""
         ax_ops = {"press", "showMenu", "setValue", "replaceSelection", "focus", "AXPress", "AXShowMenu", "AXConfirm"}
+        native_ops = {"click", "doubleClick", "rightClick", "scroll", "key", "type"}
+        if op not in ax_ops and op not in native_ops:
+            raise YabaiError(f"unsupported input op: {op}")
+
+        # Pre-action baseline capture when closed-loop verification is enabled
+        info_pre = self.inspect_window(target, strict=True)
+        win_pre = info_pre["window"]
+        wid_pre = win_pre["id"]
+        pid_pre = win_pre["pid"]
+
+        baseline_ids: set[int] | None = None
+        before_cap: dict[str, Any] | None = None
+        before_ax: dict[str, Any] | None = None
+
+        if verify:
+            baseline_ids = {
+                w["id"]
+                for w in (self.runner.query("query", "--windows") or [])
+                if w.get("pid") == pid_pre
+            }
+            before_cap = self.capture_window(str(wid_pre))
+            if self.ax_bin:
+                try:
+                    before_ax = self.ax_tree(str(wid_pre), interactive_only=False, compact=False, prime_ax=prime_ax)
+                except YabaiError:
+                    before_ax = None
+
         if op in ax_ops:
-            return self.ax_action(
-                target=target,
+            res = self.ax_action(
+                target=str(wid_pre),
                 role=role,
                 title_regex=title_regex,
                 identifier=identifier,
@@ -2040,14 +2114,27 @@ class YabaiWM:
                 confirm_destructive=confirm_destructive,
                 strict=True,
             )
-
-        if op not in ("click", "doubleClick", "key"):
-            raise YabaiError(f"unsupported input op: {op}")
+            if verify and before_cap is not None and res.get("ok"):
+                el = res.get("element") or {}
+                ef = el.get("frame") if isinstance(el.get("frame"), dict) else None
+                elem_box = {"bbox": [ef["rel_x"], ef["rel_y"], ef["w"], ef["h"]]} if ef and "rel_x" in ef else {}
+                auto_roi = self._derive_auto_roi(win_pre["frame"], elem_box, None, None)
+                ver = self.assert_changed(
+                    str(wid_pre),
+                    before_cap["path"],
+                    wait_ms=wait_ms,
+                    known_window_ids=baseline_ids,
+                    roi=auto_roi,
+                    before_ax=before_ax,
+                    expect=expect,
+                )
+                res["verified"] = bool(ver.get("verified"))
+                res["verification"] = ver
+            return res
 
         ax_bin = self._require_ax_bin()
-        info = self.inspect_window(target, strict=True)
-        win = info["window"]
-        wid = win["id"]
+        win = win_pre
+        wid = wid_pre
         frame = win["frame"]
         policy = self.get_policy()
         identity = self.toolkit_info(str(wid))
@@ -2097,8 +2184,18 @@ class YabaiWM:
         ]
         if eff_x is not None and eff_y is not None:
             cmd += ["--x", str(eff_x), "--y", str(eff_y)]
+        if dx is not None:
+            cmd += ["--dx", str(dx)]
+        if dy is not None:
+            cmd += ["--dy", str(dy)]
         if keycode is not None:
             cmd += ["--keycode", str(keycode)]
+        if key_name:
+            cmd += ["--key", key_name]
+        if op == "type":
+            if not value:
+                raise YabaiError("--value / --text required for op=type")
+            cmd += ["--text", value]
         if flags:
             cmd += ["--flags", flags]
         if foreground:
@@ -2109,11 +2206,27 @@ class YabaiWM:
             self._audit({"event": "input.result", "op_id": op_id, "wid": wid, "ok": False, "tier": tier})
             raise YabaiError(f"yaya-ax input failed: {proc.stdout.strip() or proc.stderr.strip()}")
         res = json.loads(proc.stdout)
+
+        if verify and before_cap is not None and res.get("ok"):
+            auto_roi = self._derive_auto_roi(frame, resolved_elem, eff_x, eff_y)
+            ver = self.assert_changed(
+                str(wid),
+                before_cap["path"],
+                wait_ms=wait_ms,
+                known_window_ids=baseline_ids,
+                roi=auto_roi,
+                before_ax=before_ax,
+                expect=expect,
+            )
+            res["verified"] = bool(ver.get("verified"))
+            res["verification"] = ver
+
         self._audit({
             "event": "input.result",
             "op_id": op_id,
             "wid": wid,
             "ok": bool(res.get("ok")),
+            "verified": bool(res.get("verified", False)),
             "tier": res.get("delivery_method"),
             "dispatch_status": res.get("dispatch_status"),
         })
@@ -3547,31 +3660,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_som.add_argument("--ocr", default="fast", choices=["fast", "accurate"])
     p_som.add_argument("--backend", default="auto", choices=["auto", "sck", "legacy"])
     p_som.add_argument("--prime-ax", action="store_true", help="scoped Electron/Chromium AX priming")
+    p_som.add_argument("--no-ax", action="store_true", help="skip AX traversal and run pure Vision OCR")
+    p_som.add_argument("--query", help="case-insensitive regex filter on element text/role/identifier")
     p_som.add_argument("--max-width", type=int)
 
     # toolkit (Track 2: Toolkit classification)
     p_tk = sub.add_parser("toolkit", help="classify target window UI toolkit and supported input delivery tiers")
     p_tk.add_argument("target", help="window ID or app/title regex")
 
-    # input (Track 2: Tiered Background Input)
-    p_in = sub.add_parser("input", help="policy-gated 4-tier input delivery (ax, window, focusAssisted, global)")
+    # input (Track 2: Tiered Background Input + Closed-Loop Verification)
+    p_in = sub.add_parser("input", help="policy-gated 4-tier input delivery with optional closed-loop verification")
     p_in.add_argument("target", help="window ID or unambiguous app/title regex")
-    p_in.add_argument("--op", required=True, choices=["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "key"])
+    p_in.add_argument(
+        "--op",
+        required=True,
+        choices=["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "rightClick", "scroll", "key", "type"],
+    )
     p_in.add_argument("--tier", default="auto", choices=["auto", "ax", "window", "focusAssisted", "global"])
     p_in.add_argument("--role")
     p_in.add_argument("--title")
     p_in.add_argument("--identifier")
-    p_in.add_argument("--value")
+    p_in.add_argument("--value", help="string value for setValue/replaceSelection or text for --op type")
     p_in.add_argument("--index", type=int, default=0)
     p_in.add_argument("--snapshot", help="SoM snapshot ID for --mark")
     p_in.add_argument("--mark", type=int, help="SoM element ID from `yaya som`")
     p_in.add_argument("--x", type=float)
     p_in.add_argument("--y", type=float)
+    p_in.add_argument("--dx", type=int, help="horizontal scroll wheel delta")
+    p_in.add_argument("--dy", type=int, help="vertical scroll wheel delta")
     p_in.add_argument("--keycode", type=int)
+    p_in.add_argument("--key", dest="key_name", help="human-readable key name (return, tab, escape, space, up, a..z, f1..f12)")
     p_in.add_argument("--flags", help="comma-separated modifiers: cmd,shift,option,ctrl")
     p_in.add_argument("--prime-ax", action="store_true")
     p_in.add_argument("--foreground", action="store_true", help="required for --tier global (must also be enabled in policy.json)")
     p_in.add_argument("--confirm-destructive", action="store_true")
+    p_in.add_argument("--verify", action="store_true", help="closed-loop tri-signal verification around target ROI")
+    p_in.add_argument("--wait-ms", type=int, default=250, help="post-action settle time for --verify")
+    p_in.add_argument("--expect", choices=["dialog", "roi", "ax"], help="postcondition for --verify")
+
+    # audit (Track 5: Audit journal inspection)
+    p_aud = sub.add_parser("audit", help="inspect append-only yaya audit journal")
+    aud_sub = p_aud.add_subparsers(dest="audit_cmd", required=True)
+    p_aud_tail = aud_sub.add_parser("tail", help="print last N audit records")
+    p_aud_tail.add_argument("--n", type=int, default=20)
 
     # assert-changed (#6 + Track 4 Tri-Signal Verification)
     p_ac = sub.add_parser("assert-changed", help="verify ROI/full pixel delta, semantic AX diff, or new modal dialog")
@@ -3846,6 +3977,8 @@ def main(argv: list[str] | None = None) -> int:
                 out_path=args.out,
                 ocr=args.ocr,
                 prime_ax=args.prime_ax,
+                no_ax=args.no_ax,
+                query=args.query,
                 backend=args.backend,
                 max_width=args.max_width,
             )
@@ -3867,13 +4000,22 @@ def main(argv: list[str] | None = None) -> int:
                 mark=args.mark,
                 x=args.x,
                 y=args.y,
+                dx=args.dx,
+                dy=args.dy,
                 keycode=args.keycode,
+                key_name=args.key_name,
                 flags=args.flags,
                 foreground=args.foreground,
                 confirm_destructive=args.confirm_destructive,
                 prime_ax=args.prime_ax,
+                verify=args.verify,
+                wait_ms=args.wait_ms,
+                expect=args.expect,
             )
             print(json.dumps(res, indent=2))
+        elif args.cmd == "audit":
+            if args.audit_cmd == "tail":
+                print(json.dumps(wm.audit_tail(n=args.n), indent=2))
         elif args.cmd == "assert-changed":
             res = wm.assert_changed(
                 target=args.target,

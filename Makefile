@@ -1,4 +1,4 @@
-.PHONY: build test install lint clean
+.PHONY: build test eval install lint clean
 
 build:
 	./scripts/build_ax.sh
@@ -6,8 +6,11 @@ build:
 test:
 	pytest -q tests/test_yaya.py
 
+eval: build
+	python3 evals/run_eval.py
+
 lint:
-	python3 -m py_compile yaya.py mcp_server.py tests/test_yaya.py
+	python3 -m py_compile yaya.py mcp_server.py tests/test_yaya.py evals/run_eval.py
 	bash -n scripts/build_ax.sh scripts/install.sh
 
 install: build

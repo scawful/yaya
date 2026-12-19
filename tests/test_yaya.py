@@ -882,3 +882,107 @@ def test_macro_record_sha256_gate_and_replay_plus_vdisplay_policy(tmp_path):
         assert live["results"][0]["ok"] is True
 
 
+def test_closed_loop_verified_input_and_audit_redaction(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yaya-ax")
+    seen_cmds: list[list[str]] = []
+    cap_count = {"n": 0}
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        sub = cmd[1] if cmd[0] == "/fake/yaya-ax" else ""
+        if sub == "toolkit":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "pid": 500, "toolkit": "native", "bundle_id": "com.example.Editor", "app_name": "Cursor",
+                "supported_tiers": ["ax", "window"], "window_location_symbol": True,
+            }), stderr="")
+        if sub == "capture":
+            cap_count["n"] += 1
+            out_idx = cmd.index("--out") + 1
+            Path(cmd[out_idx]).write_bytes(b"BEFORE" if cap_count["n"] == 1 else b"AFTER")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "backend": "sck", "width_pt": 1000, "height_pt": 900}), stderr="")
+        if sub == "tree":
+            val = "" if cap_count["n"] <= 1 else "ok"
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "ax_trusted": True, "pid": 500, "window_id": 10, "node_count": 1,
+                "nodes": [{"path": "0.0", "role": "AXTextField", "identifier": "input_box", "value": val, "interactive": True, "enabled": True, "actions": []}],
+            }), stderr="")
+        if sub == "input":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "ok": True, "attempted": True, "toolkit": "native", "delivery_method": "window", "dispatch_status": "posted", "verified": False,
+            }), stderr="")
+        if sub == "diff-images":
+            assert "--roi" in cmd
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "changed": True, "full_changed": True, "roi_changed": True, "delta_pct": 1.2, "roi_delta_pct": 14.5, "decision_basis": "roi",
+            }), stderr="")
+        return mock.MagicMock(returncode=0, stdout="{}", stderr="")
+
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        res = wm.input_action("10", "type", value="super-secret-token", x=200.0, y=150.0, tier="window", verify=True, wait_ms=0)
+
+    assert res["ok"] is True
+    assert res["verified"] is True
+    assert res["verification"]["visual_changed"] is True
+    assert res["verification"]["ax_changed"] is True
+    # Ensure secret typed text was passed to yaya-ax --text, NEVER logged in audit.jsonl
+    input_cmd = next(c for c in seen_cmds if len(c) > 1 and c[1] == "input")
+    assert "--text" in input_cmd and "super-secret-token" in input_cmd
+    audit_raw = wm.store.audit_path.read_text(encoding="utf-8")
+    assert "super-secret-token" not in audit_raw
+    tail = wm.audit_tail(n=5)
+    assert any(r.get("event") == "input.result" and r.get("verified") is True for r in tail)
+
+
+def test_input_new_ops_and_som_query_flags(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yaya-ax")
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        sub = cmd[1] if cmd[0] == "/fake/yaya-ax" else ""
+        if sub == "toolkit":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "pid": 500, "toolkit": "native", "bundle_id": "com.example.Editor", "app_name": "Cursor",
+                "supported_tiers": ["ax", "window"], "window_location_symbol": True,
+            }), stderr="")
+        if sub == "capture":
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"PNG")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "backend": "sck", "width_pt": 1000, "height_pt": 900}), stderr="")
+        if sub == "som":
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"SOM")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"path": cmd[cmd.index("--out") + 1], "count": 0, "elements": []}), stderr="")
+        if sub == "input":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "delivery_method": "window", "dispatch_status": "posted"}), stderr="")
+        return mock.MagicMock(returncode=0, stdout="{}", stderr="")
+
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        wm.som("10", query="Save|OK", no_ax=True)
+        wm.input_action("10", "scroll", x=100, y=100, dx=0, dy=-5, tier="window")
+        wm.input_action("10", "rightClick", x=120, y=80, tier="window")
+        wm.input_action("10", "key", key_name="return", flags="cmd", tier="window")
+        with pytest.raises(YabaiError, match="op=type"):
+            wm.input_action("10", "type", tier="window")
+
+    som_cmd = next(c for c in seen_cmds if len(c) > 1 and c[1] == "som")
+    assert "--no-ax" in som_cmd and "--query" in som_cmd and "Save|OK" in som_cmd
+    in_cmds = [c for c in seen_cmds if len(c) > 1 and c[1] == "input"]
+    assert any("--op" in c and "scroll" in c and "--dy" in c and "-5" in c for c in in_cmds)
+    assert any("--op" in c and "rightClick" in c for c in in_cmds)
+    assert any("--op" in c and "key" in c and "--key" in c and "return" in c for c in in_cmds)
+
+
+def test_mcp_schema_budget_and_audit_tail(tmp_path):
+    wm, _ = make_wm(tmp_path)
+    schema_bytes = len(json.dumps(TOOLS, separators=(",", ":")).encode("utf-8"))
+    assert len(TOOLS) == 4
+    assert schema_bytes < 5000, f"MCP schema exceeded 5 KB budget: {schema_bytes} bytes"
+    resp = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "yaya_observe", "arguments": {"mode": "audit_tail", "max_nodes": 5}},
+    })
+    assert json.loads(resp["result"]["content"][0]["text"]) == []
+
+
+
