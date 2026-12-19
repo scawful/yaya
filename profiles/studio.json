@@ -1,0 +1,12 @@
+{
+  "name": "studio",
+  "description": "Music/studio layout: Logic Pro primary left, TR-1000 App + Notes stacked right",
+  "space": "focused",
+  "layout_preset": "focus-and-stack",
+  "ratio": 0.62,
+  "apps": [
+    {"app": "Logic Pro", "launch_if_missing": false, "sub_layer": "normal"},
+    {"app": "TR-1000 App", "launch_if_missing": false, "sub_layer": "below"},
+    {"app": "Notes", "launch_if_missing": false, "sub_layer": "below"}
+  ]
+}

@@ -1,0 +1,2683 @@
+#!/usr/bin/env python3
+"""yabai-wm — Intelligent macOS window management and computer-use sandbox CLI for agents.
+
+Zero-dependency (stdlib Python 3.10+) wrapper around yabai + native macOS tools providing:
+- Compact scene graphs with usable display bounds (external_bar-aware) and 2D window occlusion analysis
+- Isolated agent Space leases (acquire/launch/release/gc) with UUID-verified space creation and pre-launch exact-app rules
+- Window-ID-targeted offscreen capture (`screencapture -l`) + CoreGraphics pixel-delta diffing & stuck-agent watchdog (`assert-changed`)
+- Event-driven yabai signal waiting (`wait-for window-created|title-change|dialog|window-destroyed`)
+- Native Swift Accessibility tree inspection and semantic actions (`ax-tree`, `ax-action` via `yabai-ax`)
+- Declarative multi-window layout engine (`arrange`) + named workflow "vibe" profiles (`profile save|apply|undo`)
+- Workspace snapshots, drift diffs, and UUID-aware rollback
+- Scoped `agent-wm-*` rule/signal lifecycle + Barista SketchyBar event notifications
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+AGENT_RULE_PREFIX = "yaya-"
+AGENT_SIGNAL_PREFIX = "yaya-sig-"
+SUBLAYER_RANK = {"below": 0, "normal": 1, "above": 2}
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "yaya"
+DEFAULT_PROFILES_DIR = Path.home() / ".config" / "yaya" / "profiles"
+BUILTIN_PROFILES_DIR = Path(__file__).resolve().parent / "profiles"
+DEFAULT_BARISTA_STATE = Path.home() / ".config" / "sketchybar" / "state.json"
+
+
+class YabaiError(RuntimeError):
+    """Raised when yabai invocation, validation, or safety checks fail."""
+
+
+@dataclass
+class Rect:
+    x: float
+    y: float
+    w: float
+    h: float
+
+    @property
+    def x2(self) -> float:
+        return self.x + self.w
+
+    @property
+    def y2(self) -> float:
+        return self.y + self.h
+
+    @property
+    def area(self) -> float:
+        return max(0.0, self.w) * max(0.0, self.h)
+
+    def intersection(self, other: "Rect") -> "Rect | None":
+        ix1 = max(self.x, other.x)
+        iy1 = max(self.y, other.y)
+        ix2 = min(self.x2, other.x2)
+        iy2 = min(self.y2, other.y2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return None
+        return Rect(ix1, iy1, ix2 - ix1, iy2 - iy1)
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "x": round(self.x, 1),
+            "y": round(self.y, 1),
+            "w": round(self.w, 1),
+            "h": round(self.h, 1),
+        }
+
+    @classmethod
+    def from_frame(cls, frame: dict[str, Any] | None) -> "Rect":
+        frame = frame or {}
+        return cls(
+            float(frame.get("x", 0.0)),
+            float(frame.get("y", 0.0)),
+            float(frame.get("w", 0.0)),
+            float(frame.get("h", 0.0)),
+        )
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug or "item"
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_external_bar(setting: str, is_main_display: bool) -> tuple[float, float]:
+    """Parse yabai external_bar setting ('all:28:0', 'main:28:0', 'off:0:0') -> (top, bottom)."""
+    parts = setting.strip().split(":")
+    if len(parts) != 3:
+        return (0.0, 0.0)
+    scope, top_s, bottom_s = parts
+    if scope == "off":
+        return (0.0, 0.0)
+    if scope == "main" and not is_main_display:
+        return (0.0, 0.0)
+    if scope not in ("all", "main"):
+        return (0.0, 0.0)
+    try:
+        return (max(0.0, float(top_s)), max(0.0, float(bottom_s)))
+    except ValueError:
+        return (0.0, 0.0)
+
+
+def compute_union_area(rects: list[Rect]) -> float:
+    """Exact area of the union of axis-aligned rectangles via vertical sweep-line."""
+    valid = [r for r in rects if r.w > 0 and r.h > 0]
+    if not valid:
+        return 0.0
+    xs = sorted({r.x for r in valid} | {r.x2 for r in valid})
+    total = 0.0
+    for i in range(len(xs) - 1):
+        x1, x2 = xs[i], xs[i + 1]
+        dx = x2 - x1
+        if dx <= 0:
+            continue
+        intervals = sorted((r.y, r.y2) for r in valid if r.x <= x1 and r.x2 >= x2)
+        if not intervals:
+            continue
+        cur_y1, cur_y2 = intervals[0]
+        covered_y = 0.0
+        for y1, y2 in intervals[1:]:
+            if y1 <= cur_y2:
+                cur_y2 = max(cur_y2, y2)
+            else:
+                covered_y += cur_y2 - cur_y1
+                cur_y1, cur_y2 = y1, y2
+        covered_y += cur_y2 - cur_y1
+        total += dx * covered_y
+    return total
+
+
+def load_barista_locked_spaces(state_path: Path | None = None) -> set[str]:
+    """Read Barista's locked spaces (indices or UUIDs) without mutating Barista state."""
+    path = state_path or Path(os.environ.get("BARISTA_STATE_FILE", str(DEFAULT_BARISTA_STATE)))
+    try:
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    spaces = data.get("spaces")
+    if not isinstance(spaces, dict):
+        return set()
+    locked = spaces.get("locked_spaces")
+    if isinstance(locked, list):
+        return {str(x) for x in locked if str(x)}
+    if isinstance(locked, dict):
+        return {str(k) for k, v in locked.items() if k and v}
+    return set()
+
+
+def find_ax_helper() -> str | None:
+    for var in ("YAYA_AX_BIN", "YABAI_AX_BIN"):
+        env = os.environ.get(var)
+        if env and os.access(env, os.X_OK):
+            return env
+    root = Path(__file__).resolve().parent
+    for candidate in (root / "bin" / "yaya-ax", root / "yaya-ax", root / "yabai-ax"):
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("yaya-ax") or shutil.which("yabai-ax")
+
+
+def notify_sketchybar_sandbox() -> None:
+    """Best-effort event trigger so Barista's ambient sandbox pill updates with zero polling."""
+    if os.environ.get("YAYA_NO_BARISTA_NOTIFY") == "1" or os.environ.get("YABAI_WM_NO_BARISTA_NOTIFY") == "1":
+        return
+    sb = shutil.which("sketchybar")
+    if not sb:
+        return
+    try:
+        subprocess.Popen(
+            [sb, "--trigger", "agent_sandbox_update"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+class YabaiRunner:
+    """Thin subprocess interface to yabai -m, mockable for unit tests."""
+
+    def __init__(self, binary: str | None = None, timeout: float = 3.0):
+        self.binary = (
+            binary
+            or os.environ.get("BARISTA_YABAI_BIN")
+            or os.environ.get("YABAI_BIN")
+            or shutil.which("yabai")
+            or "/opt/homebrew/bin/yabai"
+        )
+        self.timeout = timeout
+
+    def run(self, *args: str, timeout: float | None = None) -> str:
+        cmd = [self.binary, "-m", *args]
+        try:
+            proc = subprocess.run(
+                cmd,
+                text=True,
+                capture_output=True,
+                timeout=timeout or self.timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise YabaiError(f"yabai binary not found at {self.binary}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise YabaiError(f"yabai timed out after {timeout or self.timeout}s: {' '.join(args)}") from exc
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise YabaiError(f"yabai -m {' '.join(args)} failed: {err}")
+        return proc.stdout
+
+    def query(self, *args: str, timeout: float | None = None) -> Any:
+        raw = self.run(*args, timeout=timeout).strip()
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise YabaiError(f"invalid JSON from yabai -m {' '.join(args)}: {exc}") from exc
+
+    def config_get(self, key: str, default: str = "") -> str:
+        try:
+            return self.run("config", key).strip()
+        except YabaiError:
+            return default
+
+    def version(self) -> str:
+        try:
+            proc = subprocess.run(
+                [self.binary, "--version"],
+                text=True,
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            return proc.stdout.strip() or proc.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+
+class StateStore:
+    """Atomic flock-protected JSON store for leases, captures, profiles, and snapshots."""
+
+    def __init__(self, state_dir: Path | None = None, profiles_dir: Path | None = None):
+        env_dir = os.environ.get("YAYA_STATE_DIR") or os.environ.get("YABAI_AGENT_STATE_DIR")
+        self.root = Path(state_dir or env_dir or DEFAULT_STATE_DIR).expanduser()
+        self.leases_path = self.root / "leases.json"
+        self.activity_path = self.root / "activity.json"
+        self.snapshots_dir = self.root / "snapshots"
+        self.captures_dir = self.root / "captures"
+        env_prof = os.environ.get("YAYA_PROFILES_DIR") or os.environ.get("YABAI_WM_PROFILES_DIR")
+        self.profiles_dir = Path(profiles_dir or env_prof or DEFAULT_PROFILES_DIR).expanduser()
+
+    def set_activity(
+        self,
+        label: str,
+        owner: str = "",
+        space: int | None = None,
+        window_id: int | None = None,
+        color: str = "peach",
+        ttl_sec: float = 15.0,
+    ) -> None:
+        now = time.time()
+        payload = {
+            "active": True,
+            "label": label,
+            "owner": owner,
+            "space": space,
+            "window_id": window_id,
+            "color": color,
+            "updated_at": now,
+            "expires_at": now + ttl_sec,
+        }
+        try:
+            self._atomic_write_json(self.activity_path, payload)
+        except OSError:
+            pass
+        notify_sketchybar_sandbox()
+
+    def clear_activity(self) -> None:
+        try:
+            if self.activity_path.exists():
+                self.activity_path.unlink()
+        except OSError:
+            pass
+        notify_sketchybar_sandbox()
+
+    def _lock_path(self, target: Path) -> Path:
+        self.root.mkdir(parents=True, exist_ok=True)
+        return self.root / f".{target.name}.lock"
+
+    def read_leases(self) -> dict[str, dict[str, Any]]:
+        if not self.leases_path.exists():
+            return {}
+        try:
+            with self.leases_path.open(encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def mutate_leases(self, fn) -> Any:
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._lock_path(self.leases_path).open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            leases = self.read_leases()
+            result = fn(leases)
+            self._atomic_write_json(self.leases_path, leases)
+            return result
+
+    def save_snapshot(self, name: str, payload: dict[str, Any]) -> Path:
+        safe = _slugify(name)
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        path = self.snapshots_dir / f"{safe}.json"
+        self._atomic_write_json(path, payload)
+        return path
+
+    def load_snapshot(self, name: str) -> dict[str, Any]:
+        safe = _slugify(name)
+        path = self.snapshots_dir / f"{safe}.json"
+        if not path.exists():
+            raise YabaiError(f"snapshot '{name}' not found at {path}")
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        if not self.snapshots_dir.exists():
+            return []
+        items = []
+        for path in sorted(self.snapshots_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                items.append({
+                    "name": data.get("name", path.stem),
+                    "saved_at": data.get("saved_at"),
+                    "space_filter": data.get("space_filter"),
+                    "spaces": len(data.get("spaces", [])),
+                    "windows": len(data.get("windows", [])),
+                    "path": str(path),
+                })
+            except (OSError, json.JSONDecodeError):
+                continue
+        return items
+
+    def save_profile(self, name: str, payload: dict[str, Any]) -> Path:
+        safe = _slugify(name)
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        path = self.profiles_dir / f"{safe}.json"
+        self._atomic_write_json(path, payload)
+        return path
+
+    def load_profile(self, name: str) -> dict[str, Any]:
+        safe = _slugify(name)
+        for directory in (self.profiles_dir, BUILTIN_PROFILES_DIR):
+            path = directory / f"{safe}.json"
+            if path.exists():
+                with path.open(encoding="utf-8") as fh:
+                    return json.load(fh)
+        raise YabaiError(f"profile '{name}' not found in {self.profiles_dir} or built-ins")
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        seen: dict[str, dict[str, Any]] = {}
+        for source, directory in (("builtin", BUILTIN_PROFILES_DIR), ("user", self.profiles_dir)):
+            if not directory.exists():
+                continue
+            for path in sorted(directory.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    key = data.get("name", path.stem)
+                    seen[key] = {
+                        "name": key,
+                        "source": source,
+                        "description": data.get("description", ""),
+                        "layout_preset": data.get("layout_preset", "side-by-side"),
+                        "apps": [a.get("app", "") for a in data.get("apps", [])],
+                        "path": str(path),
+                    }
+                except (OSError, json.JSONDecodeError):
+                    continue
+        return list(seen.values())
+
+    @staticmethod
+    def _atomic_write_json(path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".yabai-agent-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+class YabaiWM:
+    """High-level intelligent window management & computer-use engine."""
+
+    def __init__(
+        self,
+        runner: YabaiRunner | None = None,
+        store: StateStore | None = None,
+        barista_state_path: Path | None = None,
+        ax_bin: str | None = None,
+    ):
+        self.runner = runner or YabaiRunner()
+        self.store = store or StateStore()
+        self.barista_state_path = barista_state_path
+        self.ax_bin = ax_bin if ax_bin is not None else find_ax_helper()
+
+    # ---- OS-State Safety Gate & Native Visual HUD ----
+
+    def os_state(self) -> dict[str, Any]:
+        """Probe macOS shell overlays (Launchpad, Mission Control, Spotlight, Screen Lock) and HID idle time."""
+        if not self.ax_bin:
+            return {
+                "available": False,
+                "safe_to_mutate_spaces": True,
+                "blockers": [],
+            }
+        try:
+            proc = subprocess.run(
+                [self.ax_bin, "os-state"],
+                text=True,
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                data["available"] = True
+                return data
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
+        return {"available": False, "safe_to_mutate_spaces": True, "blockers": []}
+
+    def wait_until_safe(self, timeout_sec: float = 4.0) -> dict[str, Any]:
+        """Defer space/window mutations while Launchpad, Mission Control, Spotlight, or Screen Lock is active."""
+        if os.environ.get("YAYA_SKIP_OS_GUARD") == "1" or os.environ.get("YABAI_WM_SKIP_OS_GUARD") == "1":
+            return {"safe_to_mutate_spaces": True, "blockers": [], "skipped": True}
+        deadline = time.time() + max(0.0, timeout_sec)
+        state = self.os_state()
+        while not state.get("safe_to_mutate_spaces", True) and time.time() < deadline:
+            time.sleep(0.2)
+            state = self.os_state()
+        if not state.get("safe_to_mutate_spaces", True):
+            blockers = ", ".join(state.get("blockers", [])) or "os_shell_busy"
+            raise YabaiError(
+                f"deferred: macOS shell busy ({blockers}); retrying later avoids colliding with user"
+            )
+        return state
+
+    def flash_hud(
+        self,
+        label: str,
+        mode: str = "banner",
+        target: str | None = None,
+        color: str = "peach",
+        duration: float = 1.4,
+    ) -> dict[str, Any]:
+        """Show a non-activating, click-through macOS HUD indicator (banner or target window border)."""
+        if os.environ.get("YAYA_HUD") == "0" or os.environ.get("YABAI_WM_HUD") == "0" or not self.ax_bin:
+            return {"shown": False, "reason": "disabled_or_missing_ax_bin"}
+        cmd = [self.ax_bin, "hud", "--mode", mode, "--label", label, "--color", color, "--duration", str(duration)]
+        if mode == "border" and target:
+            try:
+                info = self.inspect_window(target)
+                win = info["window"]
+                # Only draw a window border if that window is actually visible on screen right now;
+                # otherwise fall back to a non-intrusive top-right banner so we never draw ghost frames.
+                if win.get("is_visible"):
+                    f = win["frame"]
+                    cmd += ["--frame", f"{int(f['x'])},{int(f['y'])},{int(f['w'])},{int(f['h'])}"]
+                else:
+                    cmd[3] = "banner"
+            except YabaiError:
+                cmd[3] = "banner"
+        try:
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"shown": True, "mode": cmd[3], "label": label, "color": color, "duration": duration}
+        except OSError as exc:
+            return {"shown": False, "reason": str(exc)}
+
+    def prune_agent_signals(self, dry_run: bool = False) -> dict[str, Any]:
+        """Clean up any leaked `agent-wm-sig-*` yabai signals."""
+        try:
+            signals = self.runner.query("signal", "--list") or []
+        except YabaiError:
+            signals = []
+        leaked = [
+            s.get("label")
+            for s in signals
+            if isinstance(s, dict) and str(s.get("label", "")).startswith(AGENT_SIGNAL_PREFIX)
+        ]
+        if not dry_run:
+            for lbl in leaked:
+                try:
+                    self.runner.run("signal", "--remove", lbl)
+                except YabaiError:
+                    pass
+        return {"dry_run": dry_run, "removed": leaked}
+
+    # ---- Config & Geometry ----
+
+    def layout_metrics(self) -> dict[str, Any]:
+        ext_bar = self.runner.config_get("external_bar", "off:0:0")
+
+        def _num(key: str, default: float) -> float:
+            raw = self.runner.config_get(key, str(default))
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+
+        return {
+            "external_bar": ext_bar,
+            "top_padding": _num("top_padding", 0.0),
+            "bottom_padding": _num("bottom_padding", 0.0),
+            "left_padding": _num("left_padding", 0.0),
+            "right_padding": _num("right_padding", 0.0),
+            "window_gap": _num("window_gap", 4.0),
+        }
+
+    def usable_display_rect(self, display: dict[str, Any], metrics: dict[str, Any]) -> Rect:
+        frame = Rect.from_frame(display.get("frame"))
+        is_main = int(display.get("index", 1)) == 1
+        top_bar, bottom_bar = parse_external_bar(metrics["external_bar"], is_main)
+        x = frame.x + metrics["left_padding"]
+        y = frame.y + top_bar + metrics["top_padding"]
+        w = max(100.0, frame.w - metrics["left_padding"] - metrics["right_padding"])
+        h = max(100.0, frame.h - top_bar - bottom_bar - metrics["top_padding"] - metrics["bottom_padding"])
+        return Rect(x, y, w, h)
+
+    # ---- Scene & Occlusion Analysis ----
+
+    def build_scene(self, space_filter: int | None = None) -> dict[str, Any]:
+        displays = self.runner.query("query", "--displays") or []
+        spaces = self.runner.query("query", "--spaces") or []
+        windows = self.runner.query("query", "--windows") or []
+        metrics = self.layout_metrics()
+        locked = load_barista_locked_spaces(self.barista_state_path)
+        leases = self.store.read_leases()
+
+        lease_by_uuid: dict[str, dict[str, Any]] = {}
+        now = time.time()
+        for lid, rec in leases.items():
+            expires = rec.get("expires_at")
+            if expires and now > float(expires):
+                continue
+            suuid = rec.get("space_uuid")
+            if suuid:
+                lease_by_uuid[suuid] = {"lease_id": lid, "owner": rec.get("owner", "")}
+
+        display_by_index: dict[int, dict[str, Any]] = {}
+        scene_displays = []
+        for d in displays:
+            idx = int(d.get("index", 1))
+            usable = self.usable_display_rect(d, metrics)
+            rec = {
+                "index": idx,
+                "id": d.get("id"),
+                "uuid": d.get("uuid", ""),
+                "frame": Rect.from_frame(d.get("frame")).to_dict(),
+                "usable_frame": usable.to_dict(),
+                "spaces": d.get("spaces", []),
+            }
+            display_by_index[idx] = rec
+            scene_displays.append(rec)
+
+        windows_by_space: dict[int, list[dict[str, Any]]] = {}
+        for w in windows:
+            sp = int(w.get("space", 0))
+            windows_by_space.setdefault(sp, []).append(w)
+
+        space_by_index: dict[int, dict[str, Any]] = {}
+        scene_spaces = []
+        for s in spaces:
+            idx = int(s.get("index", 0))
+            suuid = s.get("uuid", "")
+            sp_windows = windows_by_space.get(idx, [])
+            is_locked = str(idx) in locked or (suuid and suuid in locked)
+            lease_info = lease_by_uuid.get(suuid)
+            eligible = (
+                len(sp_windows) == 0
+                and not bool(s.get("is-visible"))
+                and not bool(s.get("is-native-fullscreen"))
+                and not is_locked
+                and lease_info is None
+            )
+            rec = {
+                "index": idx,
+                "id": s.get("id"),
+                "uuid": suuid,
+                "label": s.get("label", ""),
+                "display": int(s.get("display", 1)),
+                "type": s.get("type", "float"),
+                "is_visible": bool(s.get("is-visible")),
+                "has_focus": bool(s.get("has-focus")),
+                "is_native_fullscreen": bool(s.get("is-native-fullscreen")),
+                "window_count": len(sp_windows),
+                "barista_locked": is_locked,
+                "lease": lease_info,
+                "eligible_for_sandbox": eligible,
+            }
+            space_by_index[idx] = rec
+            if space_filter is None or idx == space_filter:
+                scene_spaces.append(rec)
+
+        scene_windows = []
+        for sp_idx, sp_wins in sorted(windows_by_space.items()):
+            if space_filter is not None and sp_idx != space_filter:
+                continue
+            sp_meta = space_by_index.get(sp_idx, {})
+            disp_idx = int(sp_meta.get("display", 1))
+            disp_meta = display_by_index.get(disp_idx)
+            usable = Rect.from_frame(disp_meta["usable_frame"]) if disp_meta else Rect(0, 0, 1440, 900)
+
+            def _z_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
+                order_idx, win = pair
+                layer = SUBLAYER_RANK.get(str(win.get("sub-layer") or "normal"), 1)
+                focused = 1 if win.get("has-focus") else 0
+                return (layer, focused, -order_idx)
+
+            ranked = sorted(enumerate(sp_wins), key=_z_key, reverse=True)
+            higher_rects: list[tuple[dict[str, Any], Rect]] = []
+            for _, w in ranked:
+                rect = Rect.from_frame(w.get("frame"))
+                minimized = bool(w.get("is-minimized"))
+                hidden = bool(w.get("is-hidden"))
+                visible = bool(w.get("is-visible")) and not minimized and not hidden
+
+                occluders = []
+                overlap_rects = []
+                if not minimized and not hidden and rect.area > 0:
+                    for other_w, other_rect in higher_rects:
+                        inter = rect.intersection(other_rect)
+                        if inter and inter.area > 1.0:
+                            overlap_rects.append(inter)
+                            occluders.append({
+                                "id": other_w.get("id"),
+                                "app": other_w.get("app", ""),
+                                "overlap_pct": round(100.0 * inter.area / rect.area, 1),
+                            })
+                    higher_rects.append((w, rect))
+
+                occluded_area = compute_union_area(overlap_rects)
+                occluded_pct = round(min(100.0, 100.0 * occluded_area / rect.area), 1) if rect.area > 0 else 0.0
+                norm = {
+                    "x": round((rect.x - usable.x) / usable.w, 3) if usable.w else 0.0,
+                    "y": round((rect.y - usable.y) / usable.h, 3) if usable.h else 0.0,
+                    "w": round(rect.w / usable.w, 3) if usable.w else 0.0,
+                    "h": round(rect.h / usable.h, 3) if usable.h else 0.0,
+                }
+                block_reasons = []
+                if minimized:
+                    block_reasons.append("minimized")
+                if hidden:
+                    block_reasons.append("hidden")
+                if rect.w < 40 or rect.h < 40:
+                    block_reasons.append("too_small")
+                if occluded_pct >= 50.0:
+                    block_reasons.append(f"occluded:{occluded_pct}%")
+                if not w.get("pid"):
+                    block_reasons.append("no_pid")
+                cu_ready = len(block_reasons) == 0
+                scene_windows.append({
+                    "id": w.get("id"),
+                    "pid": w.get("pid"),
+                    "app": w.get("app", ""),
+                    "title": w.get("title", ""),
+                    "space": sp_idx,
+                    "display": disp_idx,
+                    "frame": rect.to_dict(),
+                    "normalized": norm,
+                    "is_visible": visible,
+                    "has_focus": bool(w.get("has-focus")),
+                    "is_floating": bool(w.get("is-floating")),
+                    "is_minimized": minimized,
+                    "is_hidden": hidden,
+                    "is_sticky": bool(w.get("is-sticky")),
+                    "sub_layer": w.get("sub-layer") or "normal",
+                    "subrole": w.get("subrole", ""),
+                    "occluded_pct": occluded_pct,
+                    "occluded_by": occluders,
+                    "computer_use_ready": cu_ready,
+                    "cu_block_reasons": block_reasons,
+                })
+
+        return {
+            "timestamp": int(time.time()),
+            "metrics": metrics,
+            "displays": scene_displays,
+            "spaces": scene_spaces,
+            "windows": scene_windows,
+            "summary": {
+                "display_count": len(scene_displays),
+                "space_count": len(scene_spaces),
+                "window_count": len(scene_windows),
+                "eligible_sandbox_spaces": [s["index"] for s in scene_spaces if s["eligible_for_sandbox"]],
+                "active_leases": len(lease_by_uuid),
+            },
+        }
+
+    def inspect_window(self, target: str) -> dict[str, Any]:
+        scene = self.build_scene()
+        if str(target).isdecimal():
+            wid = int(target)
+            matches = [w for w in scene["windows"] if w["id"] == wid]
+        else:
+            pat = re.compile(str(target), re.IGNORECASE)
+            matches = [
+                w for w in scene["windows"]
+                if pat.search(w["app"]) or pat.search(w["title"])
+            ]
+        if not matches:
+            raise YabaiError(f"no window matching '{target}'")
+        win = matches[0]
+        return {
+            "window": win,
+            "other_matches": [m["id"] for m in matches[1:]],
+            "computer_use_target": {
+                "scope": "app",
+                "pid": win["pid"],
+                "app": win["app"],
+                "window_id": win["id"],
+                "space": win["space"],
+                "ready": win["computer_use_ready"],
+                "occluded_pct": win["occluded_pct"],
+                "cu_block_reasons": win["cu_block_reasons"],
+            },
+        }
+
+    # ---- #1 Offscreen Window-ID Capture & #6 Pixel-Delta Watchdog ----
+
+    def diff_images(self, before_path: str | Path, after_path: str | Path, min_delta_pct: float = 0.5) -> dict[str, Any]:
+        b_path = Path(before_path).expanduser()
+        a_path = Path(after_path).expanduser()
+        if not b_path.exists():
+            raise YabaiError(f"before image not found: {b_path}")
+        if not a_path.exists():
+            raise YabaiError(f"after image not found: {a_path}")
+
+        if self.ax_bin:
+            proc = subprocess.run(
+                [self.ax_bin, "diff-images", str(b_path), str(a_path), "--min-delta-pct", str(min_delta_pct)],
+                text=True,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return json.loads(proc.stdout)
+
+        # Fallback: exact SHA-256 comparison
+        h1 = _sha256_file(b_path)
+        h2 = _sha256_file(a_path)
+        return {
+            "changed": h1 != h2,
+            "delta_pct": 100.0 if h1 != h2 else 0.0,
+            "sha256_before": h1,
+            "sha256_after": h2,
+            "fallback_mode": "sha256",
+        }
+
+    def capture_window(
+        self,
+        target: str,
+        out_path: str | Path | None = None,
+        max_width: int | None = None,
+        diff_against: str | Path | None = None,
+        min_delta_pct: float = 0.5,
+    ) -> dict[str, Any]:
+        info = self.inspect_window(target)
+        win = info["window"]
+        wid = win["id"]
+
+        if out_path:
+            dest = Path(out_path).expanduser()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self.store.captures_dir.mkdir(parents=True, exist_ok=True)
+            stamp = int(time.time() * 1000)
+            dest = self.store.captures_dir / f"win-{wid}-{stamp}.png"
+
+        sc_bin = shutil.which("screencapture") or "/usr/sbin/screencapture"
+        proc = subprocess.run(
+            [sc_bin, "-x", "-o", "-l", str(wid), str(dest)],
+            text=True,
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not dest.exists():
+            raise YabaiError(
+                f"screencapture failed for window {wid}: {proc.stderr.strip() or 'check Screen Recording permission'}"
+            )
+
+        if max_width and max_width > 0:
+            sips = shutil.which("sips") or "/usr/bin/sips"
+            subprocess.run(
+                [sips, "-Z", str(int(max_width)), str(dest)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+
+        result: dict[str, Any] = {
+            "window_id": wid,
+            "pid": win["pid"],
+            "app": win["app"],
+            "space": win["space"],
+            "path": str(dest),
+            "bytes": dest.stat().st_size,
+            "sha256": _sha256_file(dest),
+        }
+        if diff_against:
+            result["diff"] = self.diff_images(diff_against, dest, min_delta_pct=min_delta_pct)
+        return result
+
+    def assert_changed(
+        self,
+        target: str,
+        before_path: str | Path,
+        wait_ms: int = 300,
+        min_delta_pct: float = 0.5,
+        out_path: str | Path | None = None,
+        known_window_ids: set[int] | None = None,
+    ) -> dict[str, Any]:
+        info = self.inspect_window(target)
+        win = info["window"]
+        pid = win["pid"]
+        baseline_ids = known_window_ids if known_window_ids is not None else {
+            w["id"]
+            for w in (self.runner.query("query", "--windows") or [])
+            if w.get("pid") == pid
+        }
+
+        if wait_ms > 0:
+            time.sleep(wait_ms / 1000.0)
+
+        after = self.capture_window(
+            str(win["id"]),
+            out_path=out_path,
+            diff_against=before_path,
+            min_delta_pct=min_delta_pct,
+        )
+        current_windows = self.runner.query("query", "--windows") or []
+        new_dialogs = []
+        for w in current_windows:
+            if w.get("pid") != pid:
+                continue
+            subrole = str(w.get("subrole", ""))
+            is_modal = subrole in ("AXDialog", "AXSheet", "AXFloatingWindow", "AXSystemDialog")
+            if w["id"] not in baseline_ids or (is_modal and w["id"] != win["id"]):
+                new_dialogs.append({
+                    "id": w["id"],
+                    "app": w.get("app", ""),
+                    "title": w.get("title", ""),
+                    "subrole": subrole,
+                    "space": w.get("space"),
+                })
+
+        diff = after.get("diff", {})
+        visual_changed = bool(diff.get("changed", False))
+        dialog_appeared = len(new_dialogs) > 0
+        changed = visual_changed or dialog_appeared
+
+        if dialog_appeared:
+            diagnosis = f"new modal/dialog window detected (id={new_dialogs[0]['id']}, subrole={new_dialogs[0]['subrole']})"
+        elif visual_changed:
+            diagnosis = f"visual change confirmed (delta={diff.get('delta_pct')}%)"
+        else:
+            diagnosis = f"no visual change after {wait_ms}ms (delta={diff.get('delta_pct', 0.0)}% < {min_delta_pct}%)"
+
+        return {
+            "window_id": win["id"],
+            "changed": changed,
+            "visual_changed": visual_changed,
+            "dialog_appeared": dialog_appeared,
+            "pixel_delta": diff,
+            "new_dialogs": new_dialogs,
+            "after_path": after["path"],
+            "diagnosis": diagnosis,
+        }
+
+    # ---- #2 Event-Driven Signal Waiting (`wait-for`) ----
+
+    def wait_for(
+        self,
+        event: str,
+        app_regex: str | None = None,
+        title_regex: str | None = None,
+        window_id: int | None = None,
+        timeout_sec: float = 15.0,
+    ) -> dict[str, Any]:
+        event_map = {
+            "window-created": "window_created",
+            "title-change": "window_title_changed",
+            "dialog": "window_created",
+            "window-destroyed": "window_destroyed",
+        }
+        if event not in event_map:
+            raise YabaiError(f"unsupported wait-for event: {event}")
+
+        yabai_event = event_map[event]
+        app_pat = re.compile(app_regex, re.IGNORECASE) if app_regex else None
+        title_pat = re.compile(title_regex, re.IGNORECASE) if title_regex else None
+
+        def _matches_window(w: dict[str, Any]) -> bool:
+            if window_id is not None and w.get("id") != window_id:
+                return False
+            if app_pat and not app_pat.search(str(w.get("app", ""))):
+                return False
+            if title_pat and not title_pat.search(str(w.get("title", ""))):
+                return False
+            if event == "dialog":
+                subrole = str(w.get("subrole", ""))
+                if subrole not in ("AXDialog", "AXSheet", "AXFloatingWindow", "AXSystemDialog"):
+                    return False
+            return True
+
+        # Check immediate state for title-change / window-destroyed
+        if event == "title-change":
+            for w in (self.runner.query("query", "--windows") or []):
+                if _matches_window(w):
+                    return {"event": event, "matched": True, "immediate": True, "window": w}
+        elif event == "window-destroyed" and window_id is not None:
+            live_ids = {w.get("id") for w in (self.runner.query("query", "--windows") or [])}
+            if window_id not in live_ids:
+                return {"event": event, "matched": True, "immediate": True, "window_id": window_id}
+
+        sig_label = f"{AGENT_SIGNAL_PREFIX}{uuid.uuid4().hex[:8]}"
+        fd, log_path_str = tempfile.mkstemp(prefix="yabai-wm-sig-", suffix=".log")
+        os.close(fd)
+        log_path = Path(log_path_str)
+
+        action = f"/bin/sh -c 'printf \"%s\\n\" \"${{YABAI_WINDOW_ID:-}}\" >> \"{log_path}\"'"
+        add_args = ["signal", "--add", f"label={sig_label}", f"event={yabai_event}", f"action={action}"]
+        if app_regex:
+            add_args.append(f"app={app_regex}")
+        if title_regex and event != "title-change":
+            add_args.append(f"title={title_regex}")
+
+        started = time.time()
+        deadline = started + timeout_sec
+        seen_lines = 0
+
+        try:
+            self.runner.run(*add_args)
+            while time.time() <= deadline:
+                if log_path.exists():
+                    lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    if len(lines) > seen_lines:
+                        new_ids = lines[seen_lines:]
+                        seen_lines = len(lines)
+                        for raw_id in new_ids:
+                            if not raw_id.isdecimal():
+                                continue
+                            ev_wid = int(raw_id)
+                            if event == "window-destroyed":
+                                if window_id is None or ev_wid == window_id:
+                                    return {
+                                        "event": event,
+                                        "matched": True,
+                                        "elapsed_ms": int((time.time() - started) * 1000),
+                                        "window_id": ev_wid,
+                                    }
+                                continue
+                            try:
+                                w = self.runner.query("query", "--windows", "--window", str(ev_wid))
+                            except YabaiError:
+                                continue
+                            if isinstance(w, dict) and _matches_window(w):
+                                return {
+                                    "event": event,
+                                    "matched": True,
+                                    "elapsed_ms": int((time.time() - started) * 1000),
+                                    "window": w,
+                                }
+                time.sleep(0.05)
+        finally:
+            try:
+                self.runner.run("signal", "--remove", sig_label)
+            except YabaiError:
+                pass
+            try:
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        raise YabaiError(f"timed out after {timeout_sec}s waiting for {event}")
+
+    # ---- #3 Native Accessibility Tree & Semantic Actions (`yabai-ax`) ----
+
+    def _require_ax_bin(self) -> str:
+        if not self.ax_bin:
+            raise YabaiError(
+                "yabai-ax binary not found; compile ax_helper.swift with `swiftc -O ax_helper.swift -o yabai-ax`"
+            )
+        return self.ax_bin
+
+    def ax_tree(
+        self,
+        target: str,
+        interactive_only: bool = False,
+        max_depth: int = 6,
+        max_nodes: int = 300,
+        query: str | None = None,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        ax_bin = self._require_ax_bin()
+        info = self.inspect_window(target)
+        win = info["window"]
+        cmd = [
+            ax_bin, "tree",
+            "--pid", str(win["pid"]),
+            "--window-id", str(win["id"]),
+            "--max-depth", str(max_depth),
+            "--max-nodes", str(max_nodes),
+        ]
+        if interactive_only:
+            cmd.append("--interactive-only")
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=8.0, check=False)
+        if proc.returncode != 0:
+            raise YabaiError(f"yabai-ax tree failed: {proc.stdout.strip() or proc.stderr.strip()}")
+        data = json.loads(proc.stdout)
+        data["app"] = win["app"]
+        data["space"] = win["space"]
+        if query:
+            pat = re.compile(query, re.IGNORECASE)
+            nodes = [
+                n for n in data.get("nodes", [])
+                if any(
+                    pat.search(str(n.get(k, "")))
+                    for k in ("role", "subrole", "title", "description", "identifier", "value")
+                )
+            ]
+            data["nodes"] = nodes
+            data["node_count"] = len(nodes)
+        if compact:
+            return compact_ax_tree(data)
+        return data
+
+    def ax_action(
+        self,
+        target: str,
+        role: str | None = None,
+        title_regex: str | None = None,
+        identifier: str | None = None,
+        action: str = "AXPress",
+        value: str | None = None,
+        index: int = 0,
+    ) -> dict[str, Any]:
+        ax_bin = self._require_ax_bin()
+        info = self.inspect_window(target)
+        win = info["window"]
+        cmd = [
+            ax_bin, "action",
+            "--pid", str(win["pid"]),
+            "--window-id", str(win["id"]),
+            "--action", action,
+            "--index", str(index),
+        ]
+        if role:
+            cmd += ["--role", role]
+        if title_regex:
+            cmd += ["--title", title_regex]
+        if identifier:
+            cmd += ["--identifier", identifier]
+        if value is not None:
+            cmd += ["--value", value]
+        self.store.set_activity(
+            f"{win['app']} · {action}",
+            space=win["space"],
+            window_id=win["id"],
+            color="green",
+        )
+        self.flash_hud(f"Agent · {win['app']} ({action})", mode="border", target=str(win["id"]), color="green", duration=1.2)
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=8.0, check=False)
+            if proc.returncode != 0:
+                raise YabaiError(f"yabai-ax action failed: {proc.stdout.strip() or proc.stderr.strip()}")
+            return json.loads(proc.stdout)
+        finally:
+            self.store.clear_activity()
+
+    # ---- Isolated Agent Sandbox Leases ----
+
+    def sandbox_acquire(
+        self,
+        owner: str,
+        display: int | None = None,
+        layout: str = "float",
+        label: str | None = None,
+        pid: int | None = None,
+        ttl_sec: int = 3600,
+        create_if_needed: bool = True,
+    ) -> dict[str, Any]:
+        if layout not in ("float", "bsp", "stack"):
+            raise YabaiError(f"unsupported layout: {layout}")
+
+        self.wait_until_safe()
+        scene = self.build_scene()
+        candidates = [
+            s for s in scene["spaces"]
+            if s["eligible_for_sandbox"] and (display is None or s["display"] == display)
+        ]
+
+        created = False
+        chosen: dict[str, Any] | None = candidates[0] if candidates else None
+
+        if chosen is None:
+            if not create_if_needed:
+                raise YabaiError("no eligible empty non-visible space available and --no-create was set")
+            before_uuids = {s["uuid"] for s in scene["spaces"] if s.get("uuid")}
+            create_args = ["space", "--create"]
+            if display is not None:
+                create_args.append(str(display))
+            self.runner.run(*create_args)
+            after_spaces = self.runner.query("query", "--spaces") or []
+            new_spaces = [
+                s for s in after_spaces
+                if s.get("uuid") and s["uuid"] not in before_uuids
+            ]
+            if not new_spaces:
+                raise YabaiError(
+                    "yabai -m space --create exited 0 but no new Space UUID appeared "
+                    "(check yabai scripting addition with `sudo -n yabai --load-sa`)"
+                )
+            new_space = new_spaces[-1]
+            chosen = {
+                "index": int(new_space["index"]),
+                "id": new_space.get("id"),
+                "uuid": new_space["uuid"],
+                "display": int(new_space.get("display", display or 1)),
+            }
+            created = True
+
+        space_index = int(chosen["index"])
+        space_uuid = chosen["uuid"]
+
+        self.runner.run("space", str(space_index), "--layout", layout)
+        if label:
+            self.runner.run("space", str(space_index), "--label", label)
+
+        lease_id = f"lease-{_slugify(owner)}-{uuid.uuid4().hex[:6]}"
+        now = int(time.time())
+        record = {
+            "lease_id": lease_id,
+            "owner": owner,
+            "pid": pid or os.getppid(),
+            "space_index": space_index,
+            "space_uuid": space_uuid,
+            "display": chosen["display"],
+            "layout": layout,
+            "label": label or "",
+            "created_space": created,
+            "created_at": now,
+            "expires_at": now + ttl_sec,
+            "rules": [],
+            "launched_apps": [],
+            "launched_pids": [],
+        }
+
+        def _insert(leases: dict[str, dict[str, Any]]) -> None:
+            leases[lease_id] = record
+
+        self.store.mutate_leases(_insert)
+        notify_sketchybar_sandbox()
+        self.flash_hud(f"Sandbox leased · {owner} (sp#{space_index})", mode="banner", color="peach", duration=1.2)
+        return record
+
+    def _resolve_lease_space(self, lease: dict[str, Any]) -> dict[str, Any]:
+        spaces = self.runner.query("query", "--spaces") or []
+        suuid = lease.get("space_uuid")
+        for s in spaces:
+            if suuid and s.get("uuid") == suuid:
+                return s
+        raise YabaiError(f"leased space UUID {suuid} no longer exists in yabai")
+
+    def sandbox_launch(
+        self,
+        lease_id: str,
+        app: str,
+        title_regex: str | None = None,
+        manage: str = "off",
+        sub_layer: str = "below",
+        grid: str | None = None,
+        wait_sec: float = 10.0,
+        one_shot: bool = False,
+        command: list[str] | None = None,
+    ) -> dict[str, Any]:
+        leases = self.store.read_leases()
+        if lease_id not in leases:
+            raise YabaiError(f"unknown lease_id: {lease_id}")
+        self.wait_until_safe()
+        lease = leases[lease_id]
+        space = self._resolve_lease_space(lease)
+        space_index = int(space["index"])
+
+        self.store.set_activity(f"launching {app}", owner=lease.get("owner", ""), space=space_index, color="blue")
+
+        rule_label = f"{AGENT_RULE_PREFIX}{_slugify(lease_id)}-{_slugify(app)}"
+        app_regex = f"^{re.escape(app)}$"
+
+        self._remove_rule_if_exists(rule_label)
+
+        rule_args = [
+            "rule", "--add",
+            f"label={rule_label}",
+            f"app={app_regex}",
+            f"space={space_index}",
+            f"manage={manage}",
+            f"sub-layer={sub_layer}",
+        ]
+        if title_regex:
+            rule_args.append(f"title={title_regex}")
+        if grid:
+            rule_args.append(f"grid={grid}")
+        self.runner.run(*rule_args)
+
+        if not one_shot:
+            def _track_rule(all_leases: dict[str, dict[str, Any]]) -> None:
+                if lease_id in all_leases:
+                    rules = all_leases[lease_id].setdefault("rules", [])
+                    if rule_label not in rules:
+                        rules.append(rule_label)
+            self.store.mutate_leases(_track_rule)
+
+        before_windows = self.runner.query("query", "--windows") or []
+        before_ids = {w.get("id") for w in before_windows if w.get("app") == app}
+        app_had_user_windows = any(
+            w.get("app") == app and int(w.get("space", -1)) != space_index
+            for w in before_windows
+        )
+
+        if command:
+            subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            subprocess.Popen(
+                ["open", "-g", "-a", app],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        deadline = time.time() + wait_sec
+        found_window: dict[str, Any] | None = None
+        title_pat = re.compile(title_regex) if title_regex else None
+
+        try:
+            while time.time() <= deadline:
+                windows = self.runner.query("query", "--windows") or []
+                for w in windows:
+                    if w.get("app") != app:
+                        continue
+                    if title_pat and not title_pat.search(w.get("title", "")):
+                        continue
+                    if w.get("id") not in before_ids or int(w.get("space", -1)) == space_index:
+                        found_window = w
+                        break
+                if found_window is not None:
+                    break
+                time.sleep(0.2)
+        finally:
+            self.store.clear_activity()
+
+        if one_shot:
+            self._remove_rule_if_exists(rule_label)
+
+        if found_window is None:
+            raise YabaiError(
+                f"launched '{app}' but no matching window appeared within {wait_sec}s"
+            )
+
+        if int(found_window.get("space", -1)) != space_index:
+            self.runner.run("window", str(found_window["id"]), "--space", str(space_index))
+            refreshed = self.runner.query("query", "--windows", "--window", str(found_window["id"]))
+            if isinstance(refreshed, dict):
+                found_window = refreshed
+
+        # Track ownership so `sandbox release` knows whether it's safe to quit a stubborn app
+        # (only if the app had NO user windows on other Spaces prior to this launch).
+        launched_pid = found_window.get("pid")
+        def _track_launch(all_leases: dict[str, dict[str, Any]]) -> None:
+            rec = all_leases.get(lease_id)
+            if not rec:
+                return
+            if not app_had_user_windows:
+                apps_list = rec.setdefault("launched_apps", [])
+                if app not in apps_list:
+                    apps_list.append(app)
+                pids_list = rec.setdefault("launched_pids", [])
+                if launched_pid and launched_pid not in pids_list:
+                    pids_list.append(launched_pid)
+        self.store.mutate_leases(_track_launch)
+        self.flash_hud(f"{lease.get('owner', 'Agent')} · {app} on sp#{space_index}", mode="banner", color="blue", duration=1.2)
+
+        return {
+            "lease_id": lease_id,
+            "space_index": space_index,
+            "space_uuid": lease["space_uuid"],
+            "rule_label": rule_label,
+            "rule_kept": not one_shot,
+            "window": {
+                "id": found_window.get("id"),
+                "pid": found_window.get("pid"),
+                "app": found_window.get("app"),
+                "title": found_window.get("title", ""),
+                "space": found_window.get("space"),
+                "frame": Rect.from_frame(found_window.get("frame")).to_dict(),
+            },
+            "computer_use_target": {
+                "scope": "app",
+                "pid": found_window.get("pid"),
+                "app": found_window.get("app"),
+                "window_id": found_window.get("id"),
+                "space": found_window.get("space"),
+            },
+        }
+
+    def sandbox_release(
+        self,
+        lease_id: str,
+        destroy_space: bool = False,
+        close_windows: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        leases = self.store.read_leases()
+        if lease_id not in leases:
+            raise YabaiError(f"unknown lease_id: {lease_id}")
+        lease = leases[lease_id]
+        actions: list[str] = []
+
+        for label in lease.get("rules", []):
+            actions.append(f"rule --remove {label}")
+            if not dry_run:
+                self._remove_rule_if_exists(label)
+
+        space = None
+        try:
+            space = self._resolve_lease_space(lease)
+        except YabaiError:
+            space = None
+
+        if space is not None:
+            if not dry_run:
+                self.wait_until_safe()
+            sp_idx = int(space["index"])
+            all_wins = self.runner.query("query", "--windows") or []
+            sp_windows = [w for w in all_wins if int(w.get("space", -1)) == sp_idx]
+            if close_windows:
+                for w in sp_windows:
+                    wid = str(w["id"])
+                    actions.append(f"window {wid} --close")
+                    if not dry_run:
+                        try:
+                            self.runner.run("window", wid, "--close")
+                        except YabaiError:
+                            pass
+                if not dry_run and sp_windows:
+                    time.sleep(0.3)
+                    all_wins = self.runner.query("query", "--windows") or []
+                    sp_windows = [w for w in all_wins if int(w.get("space", -1)) == sp_idx]
+
+                # Handle stubborn agent-spawned dialogs (e.g. TextEdit NSOpenPanel) ONLY if
+                # the app was launched exclusively by this lease and has no windows on other Spaces.
+                if sp_windows and not dry_run:
+                    owned_apps = set(lease.get("launched_apps", []))
+                    owned_pids = set(lease.get("launched_pids", []))
+                    other_space_apps = {
+                        w.get("app")
+                        for w in all_wins
+                        if int(w.get("space", -1)) != sp_idx
+                    }
+                    quit_targets = sorted({
+                        str(w.get("app"))
+                        for w in sp_windows
+                        if (w.get("app") in owned_apps or w.get("pid") in owned_pids)
+                        and w.get("app") not in other_space_apps
+                    })
+                    for app_name in quit_targets:
+                        actions.append(f"quit agent-owned app '{app_name}'")
+                        subprocess.run(
+                            ["osascript", "-e", f'tell application "{app_name}" to quit'],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3.0,
+                            check=False,
+                        )
+                    if quit_targets:
+                        deadline = time.time() + 1.5
+                        while time.time() <= deadline:
+                            all_wins = self.runner.query("query", "--windows") or []
+                            sp_windows = [w for w in all_wins if int(w.get("space", -1)) == sp_idx]
+                            if not sp_windows:
+                                break
+                            time.sleep(0.15)
+
+            # HARD INVARIANT: Never destroy a Space while any window still resides on it,
+            # preventing macOS from spilling orphan windows onto the user's active Space.
+            if destroy_space and lease.get("created_space"):
+                if sp_windows and not (dry_run and close_windows):
+                    actions.append(
+                        f"skip space --destroy {sp_idx} ({len(sp_windows)} window(s) still present; refusing to spill onto user space)"
+                    )
+                else:
+                    actions.append(f"space {sp_idx} --destroy")
+                    if not dry_run:
+                        try:
+                            self.runner.run("space", str(sp_idx), "--destroy")
+                        except YabaiError:
+                            pass
+
+        if not dry_run:
+            def _pop(all_leases: dict[str, dict[str, Any]]) -> None:
+                all_leases.pop(lease_id, None)
+            self.store.mutate_leases(_pop)
+            notify_sketchybar_sandbox()
+
+        return {
+            "lease_id": lease_id,
+            "dry_run": dry_run,
+            "actions": actions,
+        }
+
+    def sandbox_list(self) -> list[dict[str, Any]]:
+        leases = self.store.read_leases()
+        spaces = self.runner.query("query", "--spaces") or []
+        by_uuid = {s.get("uuid"): s for s in spaces if s.get("uuid")}
+        now = time.time()
+        out = []
+        for lid, rec in sorted(leases.items()):
+            live_space = by_uuid.get(rec.get("space_uuid"))
+            expired = bool(rec.get("expires_at") and now > float(rec["expires_at"]))
+            pid_alive = _pid_alive(rec.get("pid"))
+            out.append({
+                **rec,
+                "live_space_index": live_space.get("index") if live_space else None,
+                "space_exists": live_space is not None,
+                "expired": expired,
+                "pid_alive": pid_alive,
+                "stale": expired or not pid_alive or live_space is None,
+            })
+        return out
+
+    def sandbox_gc(self, dry_run: bool = False) -> dict[str, Any]:
+        items = self.sandbox_list()
+        removed = []
+        for item in items:
+            if item["stale"]:
+                res = self.sandbox_release(
+                    item["lease_id"],
+                    destroy_space=item.get("created_space", False),
+                    close_windows=False,
+                    dry_run=dry_run,
+                )
+                removed.append(res)
+        pruned_rules = self.prune_agent_rules(dry_run=dry_run)
+        pruned_signals = self.prune_agent_signals(dry_run=dry_run)
+        if not dry_run:
+            self.store.clear_activity()
+            notify_sketchybar_sandbox()
+        return {
+            "dry_run": dry_run,
+            "removed_leases": removed,
+            "pruned_rules": pruned_rules["removed"],
+            "pruned_signals": pruned_signals["removed"],
+        }
+
+    def sandbox_reap_all(self, close_windows: bool = True, destroy_space: bool = True, dry_run: bool = False) -> dict[str, Any]:
+        items = self.sandbox_list()
+        released = []
+        for item in items:
+            released.append(
+                self.sandbox_release(
+                    item["lease_id"],
+                    destroy_space=destroy_space,
+                    close_windows=close_windows,
+                    dry_run=dry_run,
+                )
+            )
+        pruned = self.prune_agent_rules(dry_run=dry_run)
+        return {"dry_run": dry_run, "released": released, "pruned_rules": pruned["removed"]}
+
+    # ---- Declarative Layout Engine ----
+
+    @staticmethod
+    def compute_layout_frames(
+        preset: str,
+        count: int,
+        usable: Rect,
+        gap: float = 4.0,
+        ratio: float = 0.5,
+        width_frac: float = 0.75,
+        height_frac: float = 0.80,
+        corner: str = "bottom-right",
+    ) -> list[Rect]:
+        if count <= 0:
+            return []
+        ratio = max(0.2, min(0.8, ratio))
+        width_frac = max(0.15, min(1.0, width_frac))
+        height_frac = max(0.15, min(1.0, height_frac))
+
+        if preset == "side-by-side":
+            if count == 1:
+                return [Rect(usable.x, usable.y, usable.w, usable.h)]
+            if count == 2:
+                w1 = (usable.w - gap) * ratio
+                w2 = usable.w - gap - w1
+                return [
+                    Rect(usable.x, usable.y, w1, usable.h),
+                    Rect(usable.x + w1 + gap, usable.y, w2, usable.h),
+                ]
+            col_w = (usable.w - gap * (count - 1)) / count
+            return [
+                Rect(usable.x + i * (col_w + gap), usable.y, col_w, usable.h)
+                for i in range(count)
+            ]
+
+        if preset == "focus-and-stack":
+            if count == 1:
+                return [Rect(usable.x, usable.y, usable.w, usable.h)]
+            left_w = (usable.w - gap) * ratio
+            right_w = usable.w - gap - left_w
+            right_x = usable.x + left_w + gap
+            stack_n = count - 1
+            tile_h = (usable.h - gap * (stack_n - 1)) / stack_n
+            frames = [Rect(usable.x, usable.y, left_w, usable.h)]
+            for i in range(stack_n):
+                frames.append(Rect(right_x, usable.y + i * (tile_h + gap), right_w, tile_h))
+            return frames
+
+        if preset == "tri-pane":
+            if count == 1:
+                return [Rect(usable.x, usable.y, usable.w, usable.h)]
+            if count == 2:
+                return YabaiWM.compute_layout_frames("side-by-side", 2, usable, gap=gap, ratio=ratio)
+            left_w = (usable.w - gap) * ratio
+            right_w = usable.w - gap - left_w
+            right_x = usable.x + left_w + gap
+            top_h = (usable.h - gap) * 0.55
+            bot_h = usable.h - gap - top_h
+            frames = [
+                Rect(usable.x, usable.y, left_w, usable.h),
+                Rect(right_x, usable.y, right_w, top_h),
+                Rect(right_x, usable.y + top_h + gap, right_w, bot_h),
+            ]
+            for extra in range(3, count):
+                offset = (extra - 2) * 20.0
+                frames.append(Rect(right_x + offset, usable.y + top_h + gap + offset, right_w - offset, bot_h - offset))
+            return frames
+
+        if preset == "grid":
+            cols = math.ceil(math.sqrt(count))
+            rows = math.ceil(count / cols)
+            cell_w = (usable.w - gap * (cols - 1)) / cols
+            cell_h = (usable.h - gap * (rows - 1)) / rows
+            frames = []
+            for idx in range(count):
+                r = idx // cols
+                c = idx % cols
+                frames.append(Rect(
+                    usable.x + c * (cell_w + gap),
+                    usable.y + r * (cell_h + gap),
+                    cell_w,
+                    cell_h,
+                ))
+            return frames
+
+        if preset == "center":
+            w = usable.w * width_frac
+            h = usable.h * height_frac
+            x = usable.x + (usable.w - w) / 2.0
+            y = usable.y + (usable.h - h) / 2.0
+            return [Rect(x + i * 24.0, y + i * 24.0, w, h) for i in range(count)]
+
+        if preset == "pip":
+            w = usable.w * width_frac
+            h = usable.h * height_frac
+            pad = max(gap, 12.0)
+            if corner == "top-left":
+                x, y = usable.x + pad, usable.y + pad
+            elif corner == "top-right":
+                x, y = usable.x2 - w - pad, usable.y + pad
+            elif corner == "bottom-left":
+                x, y = usable.x + pad, usable.y2 - h - pad
+            else:
+                x, y = usable.x2 - w - pad, usable.y2 - h - pad
+            return [Rect(x, y, w, h) for _ in range(count)]
+
+        raise YabaiError(f"unknown layout preset: {preset}")
+
+    def arrange(
+        self,
+        preset: str,
+        space: int | None = None,
+        lease_id: str | None = None,
+        window_ids: list[int] | None = None,
+        apps: list[str] | None = None,
+        ratio: float = 0.5,
+        width_frac: float = 0.75,
+        height_frac: float = 0.80,
+        corner: str = "bottom-right",
+        allow_occupied: bool = False,
+        dry_run: bool = False,
+        verify: bool = True,
+    ) -> dict[str, Any]:
+        leases = self.store.read_leases()
+        leased_space_index: int | None = None
+        if lease_id:
+            if lease_id not in leases:
+                raise YabaiError(f"unknown lease_id: {lease_id}")
+            leased_space_index = int(self._resolve_lease_space(leases[lease_id])["index"])
+            space = leased_space_index
+
+        scene = self.build_scene()
+        if space is None:
+            focused = [s for s in scene["spaces"] if s["has_focus"]]
+            if not focused:
+                raise YabaiError("could not determine focused space; pass --space or --lease")
+            space = int(focused[0]["index"])
+
+        sp_meta = next((s for s in scene["spaces"] if s["index"] == space), None)
+        if sp_meta is None:
+            raise YabaiError(f"space {space} not found")
+
+        is_leased = sp_meta.get("lease") is not None or (leased_space_index == space)
+        if not is_leased and sp_meta["window_count"] > 0 and not allow_occupied:
+            raise YabaiError(
+                f"refusing to rearrange non-leased occupied space {space} "
+                f"({sp_meta['window_count']} window(s)); pass --allow-occupied or target a --lease"
+            )
+
+        if preset == "tile-bsp":
+            cmds = [
+                ["space", str(space), "--layout", "bsp"],
+                ["space", str(space), "--balance"],
+            ]
+            if not dry_run:
+                for cmd in cmds:
+                    self.runner.run(*cmd)
+            return {
+                "preset": preset,
+                "space": space,
+                "dry_run": dry_run,
+                "commands": cmds,
+            }
+
+        disp_meta = next((d for d in scene["displays"] if d["index"] == sp_meta["display"]), None)
+        usable = Rect.from_frame(disp_meta["usable_frame"]) if disp_meta else Rect(0, 0, 1440, 900)
+        gap = float(scene["metrics"].get("window_gap", 4.0))
+
+        sp_windows = [
+            w for w in scene["windows"]
+            if w["space"] == space and not w["is_minimized"]
+        ]
+        if window_ids:
+            id_order = {wid: idx for idx, wid in enumerate(window_ids)}
+            sp_windows = sorted(
+                [w for w in sp_windows if w["id"] in id_order],
+                key=lambda w: id_order[w["id"]],
+            )
+        elif apps:
+            app_lower = [a.lower() for a in apps]
+            selected = []
+            for a in app_lower:
+                for w in sp_windows:
+                    if w["app"].lower() == a and w not in selected:
+                        selected.append(w)
+            sp_windows = selected
+
+        if not sp_windows:
+            raise YabaiError(f"no matching windows on space {space} to arrange")
+
+        frames = self.compute_layout_frames(
+            preset=preset,
+            count=len(sp_windows),
+            usable=usable,
+            gap=gap,
+            ratio=ratio,
+            width_frac=width_frac,
+            height_frac=height_frac,
+            corner=corner,
+        )
+
+        plan = []
+        commands: list[list[str]] = []
+        for win, target_rect in zip(sp_windows, frames):
+            wid = str(win["id"])
+            win_cmds: list[list[str]] = []
+            if not win["is_floating"]:
+                win_cmds.append(["window", wid, "--toggle", "float"])
+            win_cmds.append(["window", wid, "--move", f"abs:{int(round(target_rect.x))}:{int(round(target_rect.y))}"])
+            win_cmds.append(["window", wid, "--resize", f"abs:{int(round(target_rect.w))}:{int(round(target_rect.h))}"])
+            if preset == "pip":
+                win_cmds.append(["window", wid, "--sub-layer", "above"])
+            commands.extend(win_cmds)
+            plan.append({
+                "window_id": win["id"],
+                "app": win["app"],
+                "title": win["title"],
+                "target_frame": target_rect.to_dict(),
+                "commands": win_cmds,
+            })
+
+        if not dry_run:
+            for cmd in commands:
+                self.runner.run(*cmd)
+
+        verified = None
+        if not dry_run and verify:
+            live = {
+                w["id"]: Rect.from_frame(w.get("frame")).to_dict()
+                for w in (self.runner.query("query", "--windows") or [])
+            }
+            verified = [
+                {
+                    "window_id": item["window_id"],
+                    "target": item["target_frame"],
+                    "actual": live.get(item["window_id"]),
+                }
+                for item in plan
+            ]
+
+        return {
+            "preset": preset,
+            "space": space,
+            "usable_frame": usable.to_dict(),
+            "dry_run": dry_run,
+            "plan": plan,
+            "verified": verified,
+        }
+
+    # ---- #4 Named Workflow "Vibe" Profiles (`profile`) ----
+
+    def profile_save(
+        self,
+        name: str,
+        space: int | None = None,
+        preset: str = "side-by-side",
+        ratio: float = 0.55,
+        description: str = "",
+    ) -> dict[str, Any]:
+        scene = self.build_scene()
+        if space is None:
+            focused = [s for s in scene["spaces"] if s["has_focus"]]
+            if not focused:
+                raise YabaiError("could not determine focused space; pass --space")
+            space = int(focused[0]["index"])
+        sp_windows = [
+            w for w in scene["windows"]
+            if w["space"] == space and not w["is_minimized"]
+        ]
+        apps_spec = []
+        seen_apps = set()
+        for w in sp_windows:
+            if w["app"] in seen_apps:
+                continue
+            seen_apps.add(w["app"])
+            apps_spec.append({
+                "app": w["app"],
+                "launch_if_missing": False,
+                "sub_layer": w["sub_layer"],
+            })
+        payload = {
+            "name": name,
+            "description": description or f"Saved from space {space}",
+            "space": "focused",
+            "layout_preset": preset,
+            "ratio": ratio,
+            "apps": apps_spec,
+        }
+        path = self.store.save_profile(name, payload)
+        return {"name": name, "path": str(path), "profile": payload}
+
+    def profile_apply(
+        self,
+        name: str,
+        space: int | None = None,
+        dry_run: bool = False,
+        save_undo_snapshot: bool = True,
+    ) -> dict[str, Any]:
+        profile = self.store.load_profile(name)
+        scene = self.build_scene()
+        if space is None:
+            p_space = profile.get("space", "focused")
+            if isinstance(p_space, int):
+                space = p_space
+            else:
+                focused = [s for s in scene["spaces"] if s["has_focus"]]
+                if not focused:
+                    raise YabaiError("could not determine focused space; pass --space")
+                space = int(focused[0]["index"])
+
+        undo_name = f"_pre_profile_{_slugify(name)}"
+        if save_undo_snapshot and not dry_run:
+            self.snapshot_save(undo_name)
+
+        live_windows = self.runner.query("query", "--windows") or []
+        placed_ids: list[int] = []
+        actions: list[str] = []
+
+        for spec in profile.get("apps", []):
+            app_name = spec["app"]
+            sub_layer = spec.get("sub_layer", "below")
+            launch_missing = bool(spec.get("launch_if_missing", False))
+            matches = [w for w in live_windows if w.get("app", "").lower() == app_name.lower() and not w.get("is-minimized")]
+
+            if not matches and launch_missing:
+                actions.append(f"launch app '{app_name}' (background)")
+                if not dry_run:
+                    subprocess.Popen(
+                        ["open", "-g", "-a", app_name],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    deadline = time.time() + 6.0
+                    while time.time() <= deadline:
+                        live_windows = self.runner.query("query", "--windows") or []
+                        matches = [w for w in live_windows if w.get("app", "").lower() == app_name.lower()]
+                        if matches:
+                            break
+                        time.sleep(0.25)
+
+            if not matches:
+                actions.append(f"skip '{app_name}' (not open)")
+                continue
+
+            win = matches[0]
+            wid = int(win["id"])
+            placed_ids.append(wid)
+            if int(win.get("space", -1)) != space:
+                actions.append(f"window {wid} ({app_name}) -> space {space}")
+                if not dry_run:
+                    self.runner.run("window", str(wid), "--space", str(space))
+            if sub_layer and win.get("sub-layer") != sub_layer:
+                actions.append(f"window {wid} ({app_name}) --sub-layer {sub_layer}")
+                if not dry_run:
+                    self.runner.run("window", str(wid), "--sub-layer", sub_layer)
+
+        arranged = None
+        preset = profile.get("layout_preset", "side-by-side")
+        if placed_ids:
+            arranged = self.arrange(
+                preset=preset,
+                space=space,
+                window_ids=placed_ids if not dry_run else None,
+                apps=[spec["app"] for spec in profile.get("apps", [])] if dry_run else None,
+                ratio=float(profile.get("ratio", 0.55)),
+                allow_occupied=True,
+                dry_run=dry_run,
+            )
+
+        return {
+            "profile": name,
+            "space": space,
+            "dry_run": dry_run,
+            "undo_snapshot": undo_name if (save_undo_snapshot and not dry_run) else None,
+            "placed_window_ids": placed_ids,
+            "actions": actions,
+            "arranged": arranged,
+        }
+
+    def profile_undo(self, name: str, dry_run: bool = False) -> dict[str, Any]:
+        return self.snapshot_restore(f"_pre_profile_{_slugify(name)}", dry_run=dry_run)
+
+    # ---- Workspace Snapshots & Rollback ----
+
+    def snapshot_save(self, name: str, space_filter: int | None = None) -> dict[str, Any]:
+        scene = self.build_scene(space_filter=space_filter)
+        space_uuid_by_index = {s["index"]: s["uuid"] for s in scene["spaces"]}
+        payload = {
+            "name": name,
+            "saved_at": int(time.time()),
+            "space_filter": space_filter,
+            "spaces": [
+                {
+                    "index": s["index"],
+                    "uuid": s["uuid"],
+                    "display": s["display"],
+                    "type": s["type"],
+                    "label": s["label"],
+                }
+                for s in scene["spaces"]
+            ],
+            "windows": [
+                {
+                    "id": w["id"],
+                    "pid": w["pid"],
+                    "app": w["app"],
+                    "title": w["title"],
+                    "space": w["space"],
+                    "space_uuid": space_uuid_by_index.get(w["space"], ""),
+                    "frame": w["frame"],
+                    "is_floating": w["is_floating"],
+                    "sub_layer": w["sub_layer"],
+                    "is_minimized": w["is_minimized"],
+                }
+                for w in scene["windows"]
+            ],
+        }
+        path = self.store.save_snapshot(name, payload)
+        return {
+            "name": name,
+            "path": str(path),
+            "spaces": len(payload["spaces"]),
+            "windows": len(payload["windows"]),
+        }
+
+    def snapshot_diff(self, name: str) -> dict[str, Any]:
+        snap = self.store.load_snapshot(name)
+        scene = self.build_scene(space_filter=snap.get("space_filter"))
+        live_by_id = {w["id"]: w for w in scene["windows"]}
+        snap_by_id = {w["id"]: w for w in snap.get("windows", [])}
+        live_space_uuid = {s["index"]: s["uuid"] for s in scene["spaces"]}
+
+        moved = []
+        resized = []
+        missing = []
+        added = []
+
+        for wid, sw in snap_by_id.items():
+            lw = live_by_id.get(wid)
+            if not lw:
+                missing.append({"id": wid, "app": sw["app"], "title": sw["title"]})
+                continue
+            live_suuid = live_space_uuid.get(lw["space"], "")
+            if sw.get("space_uuid") and live_suuid != sw["space_uuid"]:
+                moved.append({
+                    "id": wid,
+                    "app": sw["app"],
+                    "from_space": sw["space"],
+                    "to_space": lw["space"],
+                })
+            sf, lf = sw["frame"], lw["frame"]
+            if any(abs(sf[k] - lf[k]) > 4.0 for k in ("x", "y", "w", "h")):
+                resized.append({
+                    "id": wid,
+                    "app": sw["app"],
+                    "from_frame": sf,
+                    "to_frame": lf,
+                })
+
+        for wid, lw in live_by_id.items():
+            if wid not in snap_by_id:
+                added.append({"id": wid, "app": lw["app"], "title": lw["title"], "space": lw["space"]})
+
+        return {
+            "name": name,
+            "drifted": bool(moved or resized or missing or added),
+            "moved": moved,
+            "resized": resized,
+            "missing": missing,
+            "added": added,
+        }
+
+    def snapshot_restore(self, name: str, dry_run: bool = False) -> dict[str, Any]:
+        snap = self.store.load_snapshot(name)
+        live_spaces = self.runner.query("query", "--spaces") or []
+        live_windows = {w["id"]: w for w in (self.runner.query("query", "--windows") or [])}
+        index_by_uuid = {s.get("uuid"): int(s["index"]) for s in live_spaces if s.get("uuid")}
+        live_indices = {int(s["index"]) for s in live_spaces}
+
+        commands: list[list[str]] = []
+        skipped: list[str] = []
+
+        for sp in snap.get("spaces", []):
+            target_idx = index_by_uuid.get(sp.get("uuid")) or (
+                int(sp["index"]) if int(sp["index"]) in live_indices else None
+            )
+            if target_idx is None:
+                skipped.append(f"space {sp['index']} ({sp.get('uuid', '')}) missing")
+                continue
+            commands.append(["space", str(target_idx), "--layout", sp["type"]])
+
+        for sw in snap.get("windows", []):
+            wid = sw["id"]
+            lw = live_windows.get(wid)
+            if not lw:
+                skipped.append(f"window {wid} ({sw['app']}) no longer open")
+                continue
+            target_space = index_by_uuid.get(sw.get("space_uuid")) or (
+                int(sw["space"]) if int(sw["space"]) in live_indices else None
+            )
+            if target_space is not None and int(lw.get("space", -1)) != target_space:
+                commands.append(["window", str(wid), "--space", str(target_space)])
+            if bool(lw.get("is-floating")) != bool(sw["is_floating"]):
+                commands.append(["window", str(wid), "--toggle", "float"])
+            if sw.get("sub_layer") and lw.get("sub-layer") != sw["sub_layer"]:
+                commands.append(["window", str(wid), "--sub-layer", sw["sub_layer"]])
+            if sw["is_floating"]:
+                f = sw["frame"]
+                commands.append(["window", str(wid), "--move", f"abs:{int(round(f['x']))}:{int(round(f['y']))}"])
+                commands.append(["window", str(wid), "--resize", f"abs:{int(round(f['w']))}:{int(round(f['h']))}"])
+
+        applied = 0
+        errors = []
+        if not dry_run:
+            for cmd in commands:
+                try:
+                    self.runner.run(*cmd)
+                    applied += 1
+                except YabaiError as exc:
+                    errors.append(str(exc))
+
+        return {
+            "name": name,
+            "dry_run": dry_run,
+            "planned_commands": len(commands),
+            "applied": applied,
+            "commands": commands,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    # ---- Scoped Rules Management ----
+
+    def list_rules(self, agent_only: bool = False) -> list[dict[str, Any]]:
+        rules = self.runner.query("rule", "--list") or []
+        if agent_only:
+            return [r for r in rules if str(r.get("label", "")).startswith(AGENT_RULE_PREFIX)]
+        return rules
+
+    def add_agent_rule(
+        self,
+        label: str,
+        app_regex: str,
+        title_regex: str | None = None,
+        space: int | None = None,
+        manage: str | None = None,
+        sub_layer: str | None = None,
+        grid: str | None = None,
+    ) -> dict[str, Any]:
+        full_label = label if label.startswith(AGENT_RULE_PREFIX) else f"{AGENT_RULE_PREFIX}{_slugify(label)}"
+        self._remove_rule_if_exists(full_label)
+        args = ["rule", "--add", f"label={full_label}", f"app={app_regex}"]
+        if title_regex:
+            args.append(f"title={title_regex}")
+        if space is not None:
+            args.append(f"space={space}")
+        if manage in ("on", "off"):
+            args.append(f"manage={manage}")
+        if sub_layer in ("below", "normal", "above"):
+            args.append(f"sub-layer={sub_layer}")
+        if grid:
+            args.append(f"grid={grid}")
+        self.runner.run(*args)
+        return {"label": full_label, "command": args}
+
+    def remove_rule(self, label: str, force: bool = False) -> dict[str, Any]:
+        if not label.startswith(AGENT_RULE_PREFIX) and not force:
+            raise YabaiError(
+                f"refusing to remove non-agent rule '{label}' without --force "
+                f"(agent rules use prefix '{AGENT_RULE_PREFIX}')"
+            )
+        removed = self._remove_rule_if_exists(label)
+        return {"label": label, "removed": removed}
+
+    def prune_agent_rules(self, dry_run: bool = False) -> dict[str, Any]:
+        leases = self.store.read_leases()
+        active_labels = {
+            lbl
+            for rec in leases.values()
+            for lbl in rec.get("rules", [])
+        }
+        agent_rules = self.list_rules(agent_only=True)
+        orphans = [r["label"] for r in agent_rules if r.get("label") not in active_labels]
+        if not dry_run:
+            for lbl in orphans:
+                self._remove_rule_if_exists(lbl)
+        return {"dry_run": dry_run, "removed": orphans}
+
+    def _remove_rule_if_exists(self, label: str) -> bool:
+        rules = self.runner.query("rule", "--list") or []
+        if any(r.get("label") == label for r in rules):
+            self.runner.run("rule", "--remove", label)
+            return True
+        return False
+
+    # ---- Doctor / Preflight ----
+
+    def doctor(self) -> dict[str, Any]:
+        checks: dict[str, Any] = {
+            "binary": self.runner.binary,
+            "version": self.runner.version(),
+            "ax_helper": self.ax_bin,
+            "daemon_responsive": False,
+        }
+        try:
+            scene = self.build_scene()
+            checks["daemon_responsive"] = True
+            checks["metrics"] = scene["metrics"]
+            checks["summary"] = scene["summary"]
+        except YabaiError as exc:
+            checks["error"] = str(exc)
+            return checks
+
+        agent_rules = self.list_rules(agent_only=True)
+        leaked_signals = self.prune_agent_signals(dry_run=True)["removed"]
+        leases = self.sandbox_list()
+        checks["os_state"] = self.os_state()
+        checks["agent_rules_count"] = len(agent_rules)
+        checks["leaked_signals_count"] = len(leaked_signals)
+        checks["active_leases"] = len([l for l in leases if not l["stale"]])
+        checks["stale_leases"] = len([l for l in leases if l["stale"]])
+        checks["barista_locked_spaces"] = sorted(load_barista_locked_spaces(self.barista_state_path))
+        checks["profiles_available"] = len(self.store.list_profiles())
+        return checks
+
+
+# ---- Compact Serializers (Low-Token Agent Output) ----
+
+
+def compact_scene(scene: dict[str, Any]) -> dict[str, Any]:
+    """Strip zero/default/redundant fields and pack coordinates for ~70% smaller LLM payloads."""
+    displays = []
+    for d in scene.get("displays", []):
+        u = d["usable_frame"]
+        displays.append({
+            "i": d["index"],
+            "usable": [int(round(u["x"])), int(round(u["y"])), int(round(u["w"])), int(round(u["h"]))],
+        })
+
+    spaces = []
+    for s in scene.get("spaces", []):
+        entry: dict[str, Any] = {
+            "i": s["index"],
+            "d": s["display"],
+            "t": s["type"],
+            "n": s["window_count"],
+        }
+        if s.get("label"):
+            entry["label"] = s["label"]
+        if s.get("has_focus"):
+            entry["focus"] = True
+        elif s.get("is_visible"):
+            entry["visible"] = True
+        if s.get("is_native_fullscreen"):
+            entry["fs"] = True
+        if s.get("barista_locked"):
+            entry["locked"] = True
+        if s.get("lease"):
+            entry["lease"] = s["lease"]["lease_id"]
+        if s.get("eligible_for_sandbox"):
+            entry["sandbox_ok"] = True
+        spaces.append(entry)
+
+    windows = []
+    for w in scene.get("windows", []):
+        f = w["frame"]
+        entry = {
+            "id": w["id"],
+            "pid": w["pid"],
+            "sp": w["space"],
+            "app": w["app"],
+            "f": [int(round(f["x"])), int(round(f["y"])), int(round(f["w"])), int(round(f["h"]))],
+        }
+        if w.get("title"):
+            t = w["title"]
+            entry["title"] = (t[:60] + "…") if len(t) > 61 else t
+        if w.get("has_focus"):
+            entry["focus"] = True
+        if w.get("is_floating"):
+            entry["float"] = True
+        if w.get("sub_layer") and w["sub_layer"] != "below":
+            entry["layer"] = w["sub_layer"]
+        if w.get("computer_use_ready"):
+            entry["cu"] = "ok"
+        else:
+            entry["cu"] = w.get("cu_block_reasons") or ["blocked"]
+        windows.append(entry)
+
+    return {
+        "eligible_sandbox_spaces": scene.get("summary", {}).get("eligible_sandbox_spaces", []),
+        "displays": displays,
+        "spaces": spaces,
+        "windows": windows,
+    }
+
+
+def compact_ax_tree(tree: dict[str, Any]) -> dict[str, Any]:
+    """Strip noisy defaults from an AX tree dump so agents only pay tokens for actionable controls."""
+    nodes = []
+    for n in tree.get("nodes", []):
+        item: dict[str, Any] = {"role": n.get("role", "")}
+        for key in ("title", "description", "identifier", "value"):
+            if n.get(key):
+                item[key] = n[key]
+        if n.get("enabled") is False:
+            item["enabled"] = False
+        if n.get("focused") is True:
+            item["focused"] = True
+        if n.get("actions"):
+            item["actions"] = n["actions"]
+        f = n.get("frame")
+        if isinstance(f, dict):
+            item["f"] = [int(f.get("x", 0)), int(f.get("y", 0)), int(f.get("w", 0)), int(f.get("h", 0))]
+            item["rel"] = [int(f.get("rel_x", 0)), int(f.get("rel_y", 0))]
+        nodes.append(item)
+
+    out: dict[str, Any] = {
+        "ax_trusted": tree.get("ax_trusted", False),
+        "pid": tree.get("pid"),
+        "window_id": tree.get("window_id"),
+        "app": tree.get("app", ""),
+        "count": len(nodes),
+        "nodes": nodes,
+    }
+    return out
+
+
+# ---- Formatting & CLI ----
+
+
+def _print_scene_table(scene: dict[str, Any]) -> None:
+    s = scene["summary"]
+    print(
+        f"Displays: {s['display_count']}  Spaces: {s['space_count']}  "
+        f"Windows: {s['window_count']}  Eligible sandbox spaces: {s['eligible_sandbox_spaces']}"
+    )
+    print("\nSpaces:")
+    for sp in scene["spaces"]:
+        flags = []
+        if sp["has_focus"]:
+            flags.append("FOCUS")
+        if sp["is_visible"]:
+            flags.append("visible")
+        if sp["is_native_fullscreen"]:
+            flags.append("fullscreen")
+        if sp["barista_locked"]:
+            flags.append("locked")
+        if sp["lease"]:
+            flags.append(f"leased:{sp['lease']['lease_id']}")
+        if sp["eligible_for_sandbox"]:
+            flags.append("SANDBOX-ELIGIBLE")
+        label = f" ({sp['label']})" if sp["label"] else ""
+        print(
+            f"  #{sp['index']}{label} [d{sp['display']} {sp['type']}] "
+            f"wins={sp['window_count']} {' '.join(flags)}"
+        )
+    print("\nWindows:")
+    for w in scene["windows"]:
+        f = w["frame"]
+        reasons = ",".join(w.get("cu_block_reasons", []))
+        cu = "CU:ok" if w["computer_use_ready"] else f"CU:blocked({reasons})"
+        fl = "float" if w["is_floating"] else "tile"
+        foc = "*" if w["has_focus"] else " "
+        title = (w["title"][:44] + "…") if len(w["title"]) > 45 else w["title"]
+        print(
+            f" {foc} id={w['id']} pid={w['pid']} sp={w['space']} [{fl}/{w['sub_layer']}] "
+            f"{w['app']} — \"{title}\" ({int(f['x'])},{int(f['y'])} {int(f['w'])}x{int(f['h'])}) {cu}"
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="yaya",
+        description="Yet Another Yabai — intelligent macOS window management and computer-use sandbox CLI for agents.",
+    )
+    p.add_argument("--json", action="store_true", help="output machine-readable JSON")
+    p.add_argument("--compact", action="store_true", help="emit token-optimized compact JSON")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # doctor
+    sub.add_parser("doctor", help="check yabai health, ax helper, OS shell state, insets, Barista locks, and stale state")
+
+    # os-state & hud
+    sub.add_parser("os-state", help="check Launchpad, Mission Control, Spotlight, screen lock, and human HID idle time")
+    p_hud = sub.add_parser("hud", help="flash a click-through, non-activating visual indicator banner or window border")
+    p_hud.add_argument("label", help="text shown on the indicator")
+    p_hud.add_argument("--mode", default="banner", choices=["banner", "border"])
+    p_hud.add_argument("--target", help="window ID or app/title regex (for --mode border)")
+    p_hud.add_argument("--color", default="peach", choices=["peach", "green", "blue", "red"])
+    p_hud.add_argument("--duration", type=float, default=1.4)
+
+    # scene
+    p_scene = sub.add_parser("scene", help="inspect displays, spaces, windows, and 2D occlusion")
+    p_scene.add_argument("--space", type=int, help="filter to a single space index")
+
+    # inspect-window
+    p_insp = sub.add_parser("inspect-window", help="inspect a window by ID or app/title regex for computer use")
+    p_insp.add_argument("target", help="window ID or app/title regex")
+
+    # capture (#1)
+    p_cap = sub.add_parser("capture", help="capture a specific window offscreen by CGWindowID (no focus steal)")
+    p_cap.add_argument("target", help="window ID or app/title regex")
+    p_cap.add_argument("--out", help="destination PNG path (default: ~/.local/state/yabai-agent/captures/)")
+    p_cap.add_argument("--max-width", type=int, help="optional max dimension via sips -Z")
+    p_cap.add_argument("--diff-against", help="previous PNG to compute pixel delta against")
+    p_cap.add_argument("--min-delta-pct", type=float, default=0.5)
+
+    # assert-changed (#6)
+    p_ac = sub.add_parser("assert-changed", help="verify visual pixel delta or new modal dialog after a UI action")
+    p_ac.add_argument("target", help="window ID or app/title regex")
+    p_ac.add_argument("--before", required=True, help="PNG captured before the action")
+    p_ac.add_argument("--wait-ms", type=int, default=300, help="delay before capturing after-frame")
+    p_ac.add_argument("--min-delta-pct", type=float, default=0.5)
+    p_ac.add_argument("--out", help="optional destination path for after-frame")
+
+    # wait-for (#2)
+    p_wf = sub.add_parser("wait-for", help="event-driven wait using scoped yabai signals (auto-cleaned)")
+    p_wf.add_argument("event", choices=["window-created", "title-change", "dialog", "window-destroyed"])
+    p_wf.add_argument("--app", help="app regex filter")
+    p_wf.add_argument("--title", help="title regex filter")
+    p_wf.add_argument("--window", type=int, help="specific window ID")
+    p_wf.add_argument("--timeout-sec", type=float, default=15.0)
+
+    # ax-tree & ax-action (#3)
+    p_axt = sub.add_parser("ax-tree", help="dump semantic Accessibility tree for a window via yabai-ax")
+    p_axt.add_argument("target", help="window ID or app/title regex")
+    p_axt.add_argument("--interactive-only", action="store_true")
+    p_axt.add_argument("--max-depth", type=int, default=6)
+    p_axt.add_argument("--max-nodes", type=int, default=120)
+    p_axt.add_argument("--query", help="case-insensitive regex to filter returned AX nodes")
+
+    p_axa = sub.add_parser("ax-action", help="perform semantic Accessibility action (AXPress, focus, set-value)")
+    p_axa.add_argument("target", help="window ID or app/title regex")
+    p_axa.add_argument("--role", help="AX role (e.g. AXButton, AXTextField)")
+    p_axa.add_argument("--title", help="case-insensitive regex matching title/description/value")
+    p_axa.add_argument("--identifier", help="exact AXIdentifier")
+    p_axa.add_argument("--action", default="AXPress", help="AXPress, AXConfirm, focus, or set-value")
+    p_axa.add_argument("--value", help="string value for set-value")
+    p_axa.add_argument("--index", type=int, default=0, help="which match to act on")
+
+    # sandbox
+    p_sb = sub.add_parser("sandbox", help="manage isolated agent Space leases")
+    sb_sub = p_sb.add_subparsers(dest="sb_cmd", required=True)
+
+    p_acq = sb_sub.add_parser("acquire", help="lease an empty non-visible space (or create one with UUID verification)")
+    p_acq.add_argument("--owner", required=True, help="agent or workflow owner name")
+    p_acq.add_argument("--display", type=int, help="target display index")
+    p_acq.add_argument("--layout", default="float", choices=["float", "bsp", "stack"])
+    p_acq.add_argument("--label", help="optional yabai space label")
+    p_acq.add_argument("--pid", type=int, help="owning process PID for GC tracking")
+    p_acq.add_argument("--ttl-sec", type=int, default=3600, help="lease TTL in seconds")
+    p_acq.add_argument("--no-create", action="store_true", help="fail instead of creating a new space")
+
+    p_lch = sb_sub.add_parser("launch", help="install pre-launch exact-app rule and launch app onto leased space")
+    p_lch.add_argument("--lease", required=True, help="lease ID from `sandbox acquire`")
+    p_lch.add_argument("--app", required=True, help="exact macOS app name as reported by yabai")
+    p_lch.add_argument("--title", help="optional title regex")
+    p_lch.add_argument("--manage", default="off", choices=["on", "off"])
+    p_lch.add_argument("--sub-layer", default="below", choices=["below", "normal", "above"])
+    p_lch.add_argument("--grid", help="optional yabai grid (e.g. 10:10:1:1:8:8)")
+    p_lch.add_argument("--wait-sec", type=float, default=10.0)
+    p_lch.add_argument("--one-shot", action="store_true", help="remove the rule once the window is placed")
+    p_lch.add_argument("command", nargs="*", help="optional command after -- instead of `open -g -a`")
+
+    p_rel = sb_sub.add_parser("release", help="release a lease and clean up its rules/space")
+    p_rel.add_argument("lease_id", help="lease ID to release")
+    p_rel.add_argument("--destroy-space", action="store_true", help="destroy space if created by this lease and empty")
+    p_rel.add_argument("--close-windows", action="store_true", help="close windows on the leased space")
+    p_rel.add_argument("--dry-run", action="store_true")
+
+    sb_sub.add_parser("list", help="list active and stale leases")
+
+    p_gc = sb_sub.add_parser("gc", help="garbage-collect expired/dead leases and orphan agent rules")
+    p_gc.add_argument("--dry-run", action="store_true")
+
+    p_reap = sb_sub.add_parser("reap-all", help="release all active leases, close their windows, and destroy created spaces")
+    p_reap.add_argument("--dry-run", action="store_true")
+
+    # arrange
+    p_arr = sub.add_parser("arrange", help="apply a declarative multi-window layout preset")
+    p_arr.add_argument(
+        "preset",
+        choices=["side-by-side", "focus-and-stack", "tri-pane", "grid", "center", "pip", "tile-bsp"],
+    )
+    p_arr.add_argument("--space", type=int, help="target space index")
+    p_arr.add_argument("--lease", help="target leased space ID")
+    p_arr.add_argument("--windows", help="comma-separated window IDs in slot order")
+    p_arr.add_argument("--apps", help="comma-separated app names in slot order")
+    p_arr.add_argument("--ratio", type=float, default=0.5, help="primary pane split ratio (0.2-0.8)")
+    p_arr.add_argument("--width-frac", type=float, default=0.75)
+    p_arr.add_argument("--height-frac", type=float, default=0.80)
+    p_arr.add_argument("--corner", default="bottom-right", choices=["top-left", "top-right", "bottom-left", "bottom-right"])
+    p_arr.add_argument("--allow-occupied", action="store_true", help="allow rearranging a non-leased occupied user space")
+    p_arr.add_argument("--dry-run", action="store_true")
+    p_arr.add_argument("--no-verify", action="store_true")
+
+    # profile (#4)
+    p_pr = sub.add_parser("profile", help="manage named workflow workspace profiles")
+    pr_sub = p_pr.add_subparsers(dest="pr_cmd", required=True)
+    pr_sub.add_parser("list", help="list available user and built-in profiles")
+    p_prs = pr_sub.add_parser("save", help="save current space's apps as a reusable profile")
+    p_prs.add_argument("name")
+    p_prs.add_argument("--space", type=int)
+    p_prs.add_argument("--preset", default="side-by-side")
+    p_prs.add_argument("--ratio", type=float, default=0.55)
+    p_prs.add_argument("--description", default="")
+    p_pra = pr_sub.add_parser("apply", help="apply a named profile (with automatic pre-apply undo snapshot)")
+    p_pra.add_argument("name")
+    p_pra.add_argument("--space", type=int)
+    p_pra.add_argument("--dry-run", action="store_true")
+    p_pra.add_argument("--no-undo-snapshot", action="store_true")
+    p_pru = pr_sub.add_parser("undo", help="restore the pre-apply snapshot for a profile")
+    p_pru.add_argument("name")
+    p_pru.add_argument("--dry-run", action="store_true")
+
+    # snapshot
+    p_sn = sub.add_parser("snapshot", help="save, diff, and restore workspace snapshots")
+    sn_sub = p_sn.add_subparsers(dest="sn_cmd", required=True)
+    p_sns = sn_sub.add_parser("save", help="save current topology")
+    p_sns.add_argument("name")
+    p_sns.add_argument("--space", type=int)
+    sn_sub.add_parser("list", help="list saved snapshots")
+    p_snd = sn_sub.add_parser("diff", help="diff live topology against snapshot")
+    p_snd.add_argument("name")
+    p_snr = sn_sub.add_parser("restore", help="restore windows/spaces from snapshot")
+    p_snr.add_argument("name")
+    p_snr.add_argument("--dry-run", action="store_true")
+
+    # rules
+    p_ru = sub.add_parser("rules", help="manage scoped agent-wm-* yabai rules")
+    ru_sub = p_ru.add_subparsers(dest="ru_cmd", required=True)
+    p_rul = ru_sub.add_parser("list", help="list yabai rules")
+    p_rul.add_argument("--agent-only", action="store_true")
+    p_rua = ru_sub.add_parser("add", help="add an agent-wm-* rule")
+    p_rua.add_argument("--label", required=True)
+    p_rua.add_argument("--app", required=True)
+    p_rua.add_argument("--title")
+    p_rua.add_argument("--space", type=int)
+    p_rua.add_argument("--manage", choices=["on", "off"])
+    p_rua.add_argument("--sub-layer", choices=["below", "normal", "above"])
+    p_rua.add_argument("--grid")
+    p_rur = ru_sub.add_parser("remove", help="remove a rule by label")
+    p_rur.add_argument("label")
+    p_rur.add_argument("--force", action="store_true", help="allow removing non-agent rules")
+    p_rup = ru_sub.add_parser("prune-agent", help="remove orphan agent-wm-* rules not owned by an active lease")
+    p_rup.add_argument("--dry-run", action="store_true")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    wm = YabaiWM()
+
+    try:
+        if args.cmd == "doctor":
+            res = wm.doctor()
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "os-state":
+            res = wm.os_state()
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "hud":
+            res = wm.flash_hud(
+                label=args.label,
+                mode=args.mode,
+                target=args.target,
+                color=args.color,
+                duration=args.duration,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "scene":
+            res = wm.build_scene(space_filter=args.space)
+            if args.compact:
+                print(json.dumps(compact_scene(res), separators=(",", ":")))
+            elif args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                _print_scene_table(res)
+        elif args.cmd == "inspect-window":
+            res = wm.inspect_window(args.target)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "capture":
+            res = wm.capture_window(
+                target=args.target,
+                out_path=args.out,
+                max_width=args.max_width,
+                diff_against=args.diff_against,
+                min_delta_pct=args.min_delta_pct,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "assert-changed":
+            res = wm.assert_changed(
+                target=args.target,
+                before_path=args.before,
+                wait_ms=args.wait_ms,
+                min_delta_pct=args.min_delta_pct,
+                out_path=args.out,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "wait-for":
+            res = wm.wait_for(
+                event=args.event,
+                app_regex=args.app,
+                title_regex=args.title,
+                window_id=args.window,
+                timeout_sec=args.timeout_sec,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "ax-tree":
+            res = wm.ax_tree(
+                target=args.target,
+                interactive_only=args.interactive_only,
+                max_depth=args.max_depth,
+                max_nodes=args.max_nodes,
+                query=args.query,
+                compact=args.compact,
+            )
+            if args.compact:
+                print(json.dumps(res, separators=(",", ":")))
+            else:
+                print(json.dumps(res, indent=2))
+        elif args.cmd == "ax-action":
+            res = wm.ax_action(
+                target=args.target,
+                role=args.role,
+                title_regex=args.title,
+                identifier=args.identifier,
+                action=args.action,
+                value=args.value,
+                index=args.index,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "sandbox":
+            if args.sb_cmd == "acquire":
+                res = wm.sandbox_acquire(
+                    owner=args.owner,
+                    display=args.display,
+                    layout=args.layout,
+                    label=args.label,
+                    pid=args.pid,
+                    ttl_sec=args.ttl_sec,
+                    create_if_needed=not args.no_create,
+                )
+            elif args.sb_cmd == "launch":
+                cmd = args.command
+                if cmd and cmd[0] == "--":
+                    cmd = cmd[1:]
+                res = wm.sandbox_launch(
+                    lease_id=args.lease,
+                    app=args.app,
+                    title_regex=args.title,
+                    manage=args.manage,
+                    sub_layer=args.sub_layer,
+                    grid=args.grid,
+                    wait_sec=args.wait_sec,
+                    one_shot=args.one_shot,
+                    command=cmd or None,
+                )
+            elif args.sb_cmd == "release":
+                res = wm.sandbox_release(
+                    lease_id=args.lease_id,
+                    destroy_space=args.destroy_space,
+                    close_windows=args.close_windows,
+                    dry_run=args.dry_run,
+                )
+            elif args.sb_cmd == "list":
+                res = wm.sandbox_list()
+            elif args.sb_cmd == "gc":
+                res = wm.sandbox_gc(dry_run=args.dry_run)
+            elif args.sb_cmd == "reap-all":
+                res = wm.sandbox_reap_all(dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "arrange":
+            wids = [int(x.strip()) for x in args.windows.split(",") if x.strip()] if args.windows else None
+            apps = [x.strip() for x in args.apps.split(",") if x.strip()] if args.apps else None
+            res = wm.arrange(
+                preset=args.preset,
+                space=args.space,
+                lease_id=args.lease,
+                window_ids=wids,
+                apps=apps,
+                ratio=args.ratio,
+                width_frac=args.width_frac,
+                height_frac=args.height_frac,
+                corner=args.corner,
+                allow_occupied=args.allow_occupied,
+                dry_run=args.dry_run,
+                verify=not args.no_verify,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "profile":
+            if args.pr_cmd == "list":
+                res = wm.store.list_profiles()
+            elif args.pr_cmd == "save":
+                res = wm.profile_save(
+                    args.name,
+                    space=args.space,
+                    preset=args.preset,
+                    ratio=args.ratio,
+                    description=args.description,
+                )
+            elif args.pr_cmd == "apply":
+                res = wm.profile_apply(
+                    args.name,
+                    space=args.space,
+                    dry_run=args.dry_run,
+                    save_undo_snapshot=not args.no_undo_snapshot,
+                )
+            elif args.pr_cmd == "undo":
+                res = wm.profile_undo(args.name, dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "snapshot":
+            if args.sn_cmd == "save":
+                res = wm.snapshot_save(args.name, space_filter=args.space)
+            elif args.sn_cmd == "list":
+                res = wm.store.list_snapshots()
+            elif args.sn_cmd == "diff":
+                res = wm.snapshot_diff(args.name)
+            elif args.sn_cmd == "restore":
+                res = wm.snapshot_restore(args.name, dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "rules":
+            if args.ru_cmd == "list":
+                res = wm.list_rules(agent_only=args.agent_only)
+            elif args.ru_cmd == "add":
+                res = wm.add_agent_rule(
+                    label=args.label,
+                    app_regex=args.app,
+                    title_regex=args.title,
+                    space=args.space,
+                    manage=args.manage,
+                    sub_layer=args.sub_layer,
+                    grid=args.grid,
+                )
+            elif args.ru_cmd == "remove":
+                res = wm.remove_rule(args.label, force=args.force)
+            elif args.ru_cmd == "prune-agent":
+                res = wm.prune_agent_rules(dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+        return 0
+    except YabaiError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

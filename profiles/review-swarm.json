@@ -1,0 +1,12 @@
+{
+  "name": "review-swarm",
+  "description": "Code & agent review: Cursor/Grok Build left, Safari/browser top-right, Terminal bottom-right",
+  "space": "focused",
+  "layout_preset": "tri-pane",
+  "ratio": 0.58,
+  "apps": [
+    {"app": "Cursor", "launch_if_missing": false, "sub_layer": "below"},
+    {"app": "Safari", "launch_if_missing": false, "sub_layer": "below"},
+    {"app": "Terminal", "launch_if_missing": false, "sub_layer": "below"}
+  ]
+}

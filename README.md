@@ -1,0 +1,82 @@
+# yaya — Yet Another Yabai
+
+**Intelligent macOS window management, isolated agent Spaces, and focus-free computer-use infrastructure built on top of `yabai` + native macOS APIs.**
+
+Zero Python dependencies (stdlib Python 3.10+) + a single-file native Swift helper (`yaya-ax`) + a slim **4-tool** stdio MCP server designed so it doesn't bloat agent context.
+
+---
+
+## Why `yaya`?
+
+Agents driving macOS GUIs usually burn tokens on full-screen screenshots, hijack the user's active Space, collide with Mission Control / Launchpad transitions, and leave stray windows or yabai rules behind. `yaya` wraps `yabai` and macOS Quartz/Accessibility APIs into a safe, human-first layer:
+
+- **Compact Scene & 2D Occlusion Graph (`yaya scene`, `yaya --compact scene`)**: Subtracts `external_bar` insets & paddings, computes exact sweep-line 2D overlap (`sub-layer` aware), respects Barista locked Spaces, and emits `computer_use_ready` + `cu_block_reasons`.
+- **Isolated Agent Space Leases (`yaya sandbox acquire|launch|release|list|gc|reap-all`)**:
+  - Reuses an eligible empty, hidden, unlocked, unleased Space — or creates one via `yabai -m space --create` with **UUID verification**.
+  - Installs a scoped `yaya-*` exact-app rule *before* launching in background (`open -g -a`).
+  - **Zero-spill release**: tracks agent-spawned apps/PIDs, cleanly closes/quits stubborn agent-owned dialogs (e.g. `NSOpenPanel`), and **refuses** to destroy a Space if any window remains on it.
+- **Anti-Collision OS Shell Guard (`yaya os-state`)**: Detects **Launchpad**, **Mission Control**, **Spotlight / Raycast / Alfred**, **Screen Lock**, and human HID idle time via CoreGraphics — automatically deferring space mutations while the user is in a system transition.
+- **Visible Computer-Use Indicators (`yaya hud` + Barista Pill)**:
+  - Non-activating, click-through AppKit HUD (`--mode banner` or glowing `--mode border --target <wid>`) that never steals focus or enters `Cmd+Tab`.
+  - Event-driven SketchyBar/Barista trigger (`agent_sandbox_update`) with zero polling.
+- **Offscreen Window Capture (`yaya capture`) & Stuck-Agent Watchdog (`yaya assert-changed`)**: Captures a single `CGWindowID` offscreen (`screencapture -x -o -l`), measures 64×64 CoreGraphics pixel delta in ~15ms, and catches newly spawned modals/sheets (`AXDialog`, `AXSheet`).
+- **Event-Driven Signals (`yaya wait-for`)**: Auto-cleaned `yabai -m signal` waits for `window-created`, `title-change`, `dialog`, and `window-destroyed`.
+- **Semantic Accessibility Tree & Background Actions (`yaya ax-tree`, `yaya ax-action`)**: Native Swift AX walker with `_AXUIElementGetWindow` window matching, regex `--query` filtering, and background `AXPress` / `focus` / `set-value`.
+- **Declarative Layouts (`yaya arrange`), Named Workflow Profiles (`yaya profile`), & UUID Snapshots (`yaya snapshot`)**: Presets (`side-by-side`, `focus-and-stack`, `tri-pane`, `grid`, `center`, `pip`, `tile-bsp`), built-in profiles (`oracle-dev`, `review-swarm`, `studio`) with automatic pre-apply undo snapshots, and Mission Control reorder-safe rollback.
+- **Slim 4-Tool MCP Server (`mcp_server.py`)**: Consolidates all capabilities into `yaya_observe`, `yaya_sandbox`, `yaya_layout`, and `yaya_act` (~3.5 KB total schema, compact JSON by default).
+
+---
+
+## Install
+
+Requires macOS with `yabai` (v7+, scripting addition recommended for Space create/destroy) and Xcode Command Line Tools (`swiftc`).
+
+```bash
+git clone https://github.com/scawful/yaya.git
+cd yaya
+make install   # builds bin/yaya-ax and symlinks yaya + yaya-ax into ~/bin
+make test
+```
+
+## Quick Start
+
+```bash
+# Health, OS shell state (Launchpad/Mission Control/idle), and compact scene
+yaya doctor
+yaya os-state
+yaya --compact scene
+
+# Isolated computer-use sandbox
+LEASE=$(yaya sandbox acquire --owner browser-qa --layout float | jq -r .lease_id)
+yaya sandbox launch --lease "$LEASE" --app "Safari" --grid 10:10:1:1:8:8
+yaya capture "Safari" --max-width 1280 --out /tmp/before.png
+yaya --compact ax-tree "Safari" --interactive-only --query "Reload|Search"
+yaya ax-action "Safari" --role AXButton --title "Reload" --action AXPress
+yaya assert-changed "Safari" --before /tmp/before.png --wait-ms 400
+yaya sandbox release "$LEASE" --close-windows --destroy-space
+
+# Visual indicator banner / target border (click-through, zero focus steal)
+yaya hud "Agent active on sp#4" --color peach --duration 1.5
+
+# Named workflow profiles with instant rollback
+yaya profile list
+yaya profile apply review-swarm --dry-run
+yaya profile undo review-swarm
+```
+
+## MCP Registration (Cursor / Claude / Codex)
+
+```json
+{
+  "mcpServers": {
+    "yaya": {
+      "command": "/opt/homebrew/bin/python3",
+      "args": ["/path/to/yaya/mcp_server.py"]
+    }
+  }
+}
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

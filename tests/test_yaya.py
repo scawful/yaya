@@ -1,0 +1,576 @@
+"""Unit tests for yabai_wm and mcp_server using a deterministic mock YabaiRunner."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mcp_server import TOOLS, handle_request
+from yaya import (
+    AGENT_RULE_PREFIX,
+    AGENT_SIGNAL_PREFIX,
+    Rect,
+    StateStore,
+    YabaiError,
+    YabaiWM,
+    compute_union_area,
+    parse_external_bar,
+)
+
+
+class MockYabaiRunner:
+    """In-memory mock of yabai -m queries, rules, signals, and mutations."""
+
+    def __init__(self, displays=None, spaces=None, windows=None, rules=None, config=None):
+        self.displays = displays or [
+            {"index": 1, "id": 1, "uuid": "DISP-1", "frame": {"x": 0.0, "y": 0.0, "w": 1500.0, "h": 1000.0}, "spaces": [1, 2, 3]}
+        ]
+        self.spaces = spaces or [
+            {"index": 1, "id": 101, "uuid": "SP-1", "label": "work", "display": 1, "type": "float", "is-visible": True, "has-focus": True, "is-native-fullscreen": False},
+            {"index": 2, "id": 102, "uuid": "SP-2", "label": "", "display": 1, "type": "float", "is-visible": False, "has-focus": False, "is-native-fullscreen": False},
+            {"index": 3, "id": 103, "uuid": "SP-3", "label": "", "display": 1, "type": "float", "is-visible": False, "has-focus": False, "is-native-fullscreen": False},
+        ]
+        self.windows = windows if windows is not None else [
+            {"id": 10, "pid": 500, "app": "Cursor", "title": "Editor", "space": 1, "display": 1, "frame": {"x": 0.0, "y": 28.0, "w": 1000.0, "h": 900.0}, "is-visible": True, "has-focus": True, "is-floating": True, "is-minimized": False, "is-hidden": False, "is-sticky": False, "sub-layer": "below", "subrole": "AXStandardWindow"},
+            {"id": 11, "pid": 501, "app": "Terminal", "title": "zsh", "space": 1, "display": 1, "frame": {"x": 500.0, "y": 28.0, "w": 1000.0, "h": 900.0}, "is-visible": True, "has-focus": False, "is-floating": True, "is-minimized": False, "is-hidden": False, "is-sticky": False, "sub-layer": "below", "subrole": "AXStandardWindow"},
+            {"id": 20, "pid": 600, "app": "Safari", "title": "Docs", "space": 2, "display": 1, "frame": {"x": 10.0, "y": 30.0, "w": 800.0, "h": 700.0}, "is-visible": False, "has-focus": False, "is-floating": True, "is-minimized": False, "is-hidden": False, "is-sticky": False, "sub-layer": "below", "subrole": "AXStandardWindow"},
+        ]
+        self.rules = rules if rules is not None else [
+            {"index": 0, "label": "barista-level-base", "app": ".*", "sub-layer": "below"}
+        ]
+        self.signals: list[dict[str, str]] = []
+        self.config = config or {
+            "external_bar": "all:28:0",
+            "top_padding": "2",
+            "bottom_padding": "2",
+            "left_padding": "2",
+            "right_padding": "2",
+            "window_gap": "4",
+        }
+        self.binary = "/opt/homebrew/bin/yabai"
+        self.commands: list[tuple[str, ...]] = []
+        self.create_space_noop = False
+        self._next_space_id = 200
+        self.on_signal_added = None
+
+    def version(self) -> str:
+        return "yabai-v7.1.18"
+
+    def config_get(self, key: str, default: str = "") -> str:
+        return self.config.get(key, default)
+
+    def run(self, *args: str, timeout=None) -> str:
+        self.commands.append(args)
+        if args[:2] == ("query", "--displays"):
+            return json.dumps(self.displays)
+        if args[:2] == ("query", "--spaces"):
+            return json.dumps(self.spaces)
+        if args[:2] == ("query", "--windows"):
+            if len(args) == 4 and args[2] == "--window":
+                wid = int(args[3])
+                match = next((w for w in self.windows if w["id"] == wid), None)
+                return json.dumps(match or {})
+            return json.dumps(self.windows)
+        if args[:2] == ("rule", "--list"):
+            return json.dumps(self.rules)
+        if args[:2] == ("rule", "--add"):
+            rec = {}
+            for kv in args[2:]:
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    rec[k] = v
+            self.rules.append(rec)
+            return ""
+        if args[:2] == ("rule", "--remove"):
+            lbl = args[2]
+            self.rules = [r for r in self.rules if r.get("label") != lbl]
+            return ""
+        if args[:2] == ("signal", "--add"):
+            rec = {}
+            for kv in args[2:]:
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    rec[k] = v
+            self.signals.append(rec)
+            if self.on_signal_added:
+                self.on_signal_added(rec)
+            return ""
+        if args[:2] == ("signal", "--remove"):
+            lbl = args[2]
+            self.signals = [s for s in self.signals if s.get("label") != lbl]
+            return ""
+        if args[:2] == ("space", "--create"):
+            if not self.create_space_noop:
+                new_idx = len(self.spaces) + 1
+                self._next_space_id += 1
+                self.spaces.append({
+                    "index": new_idx,
+                    "id": self._next_space_id,
+                    "uuid": f"SP-NEW-{new_idx}",
+                    "label": "",
+                    "display": 1,
+                    "type": "float",
+                    "is-visible": False,
+                    "has-focus": False,
+                    "is-native-fullscreen": False,
+                })
+            return ""
+        if len(args) == 3 and args[0] == "space" and args[2] == "--destroy":
+            idx = int(args[1])
+            self.spaces = [s for s in self.spaces if s["index"] != idx]
+            return ""
+        if len(args) == 4 and args[0] == "space" and args[2] == "--layout":
+            idx = int(args[1])
+            for s in self.spaces:
+                if s["index"] == idx:
+                    s["type"] = args[3]
+            return ""
+        if len(args) == 4 and args[0] == "space" and args[2] == "--label":
+            idx = int(args[1])
+            for s in self.spaces:
+                if s["index"] == idx:
+                    s["label"] = args[3]
+            return ""
+        if args[0] == "window" and len(args) >= 3:
+            wid = int(args[1])
+            win = next((w for w in self.windows if w["id"] == wid), None)
+            if win:
+                if args[2] == "--move" and args[3].startswith("abs:"):
+                    _, x, y = args[3].split(":")
+                    win["frame"]["x"] = float(x)
+                    win["frame"]["y"] = float(y)
+                elif args[2] == "--resize" and args[3].startswith("abs:"):
+                    _, w, h = args[3].split(":")
+                    win["frame"]["w"] = float(w)
+                    win["frame"]["h"] = float(h)
+                elif args[2] == "--toggle" and args[3] == "float":
+                    win["is-floating"] = not win["is-floating"]
+                elif args[2] == "--sub-layer":
+                    win["sub-layer"] = args[3]
+                elif args[2] == "--space":
+                    win["space"] = int(args[3])
+                elif args[2] == "--close":
+                    self.windows = [w for w in self.windows if w["id"] != wid]
+            return ""
+        return ""
+
+    def query(self, *args: str, timeout=None):
+        raw = self.run(*args, timeout=timeout).strip()
+        return json.loads(raw) if raw else None
+
+
+def make_wm(tmp_path: Path, runner: MockYabaiRunner | None = None, locked_spaces=None, ax_bin: str = ""):
+    runner = runner or MockYabaiRunner()
+    store = StateStore(state_dir=tmp_path / "state", profiles_dir=tmp_path / "profiles")
+    barista_state = tmp_path / "barista_state.json"
+    if locked_spaces is not None:
+        barista_state.write_text(json.dumps({"spaces": {"locked_spaces": locked_spaces}}), encoding="utf-8")
+    return YabaiWM(runner=runner, store=store, barista_state_path=barista_state, ax_bin=ax_bin), runner
+
+
+def test_parse_external_bar():
+    assert parse_external_bar("all:28:0", is_main_display=True) == (28.0, 0.0)
+    assert parse_external_bar("all:28:12", is_main_display=False) == (28.0, 12.0)
+    assert parse_external_bar("main:28:0", is_main_display=True) == (28.0, 0.0)
+    assert parse_external_bar("main:28:0", is_main_display=False) == (0.0, 0.0)
+    assert parse_external_bar("off:28:0", is_main_display=True) == (0.0, 0.0)
+
+
+def test_union_area():
+    r1 = Rect(0, 0, 100, 100)
+    r2 = Rect(50, 0, 100, 100)
+    assert compute_union_area([r1, r2]) == pytest.approx(15000.0)
+    assert compute_union_area([r1, r1]) == pytest.approx(10000.0)
+
+
+def test_scene_occlusion_and_sandbox_eligibility(tmp_path):
+    wm, _ = make_wm(tmp_path)
+    scene = wm.build_scene()
+
+    usable = scene["displays"][0]["usable_frame"]
+    assert usable == {"x": 2.0, "y": 30.0, "w": 1496.0, "h": 968.0}
+
+    sp3 = next(s for s in scene["spaces"] if s["index"] == 3)
+    assert sp3["eligible_for_sandbox"] is True
+    assert scene["summary"]["eligible_sandbox_spaces"] == [3]
+
+    w_cursor = next(w for w in scene["windows"] if w["id"] == 10)
+    w_term = next(w for w in scene["windows"] if w["id"] == 11)
+    assert w_cursor["occluded_pct"] == 0.0
+    assert w_cursor["computer_use_ready"] is True
+    assert w_cursor["cu_block_reasons"] == []
+    assert w_term["occluded_pct"] == 50.0
+    assert w_term["computer_use_ready"] is False
+    assert w_term["cu_block_reasons"] == ["occluded:50.0%"]
+    assert w_term["occluded_by"][0]["id"] == 10
+
+
+def test_barista_locked_space_not_eligible(tmp_path):
+    wm, _ = make_wm(tmp_path, locked_spaces={"3": True})
+    scene = wm.build_scene()
+    sp3 = next(s for s in scene["spaces"] if s["index"] == 3)
+    assert sp3["barista_locked"] is True
+    assert sp3["eligible_for_sandbox"] is False
+
+
+def test_sandbox_acquire_reuses_then_creates_with_uuid_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("YABAI_WM_NO_BARISTA_NOTIFY", "1")
+    wm, runner = make_wm(tmp_path)
+
+    lease1 = wm.sandbox_acquire(owner="agent-a", layout="float", label="qa-1")
+    assert lease1["space_index"] == 3
+    assert lease1["created_space"] is False
+
+    lease2 = wm.sandbox_acquire(owner="agent-b", layout="bsp")
+    assert lease2["space_index"] == 4
+    assert lease2["space_uuid"] == "SP-NEW-4"
+    assert lease2["created_space"] is True
+
+    runner.create_space_noop = True
+    with pytest.raises(YabaiError, match="no new Space UUID appeared"):
+        wm.sandbox_acquire(owner="agent-c")
+
+
+def test_sandbox_launch_release_and_reap_all(tmp_path, monkeypatch):
+    monkeypatch.setenv("YABAI_WM_NO_BARISTA_NOTIFY", "1")
+    wm, runner = make_wm(tmp_path)
+    lease = wm.sandbox_acquire(owner="browser-qa")
+
+    def fake_popen(cmd, **kwargs):
+        runner.windows.append({
+            "id": 99,
+            "pid": 9999,
+            "app": "Preview",
+            "title": "Screenshot.png",
+            "space": lease["space_index"],
+            "display": 1,
+            "frame": {"x": 100.0, "y": 100.0, "w": 600.0, "h": 500.0},
+            "is-visible": False,
+            "has-focus": False,
+            "is-floating": True,
+            "is-minimized": False,
+            "is-hidden": False,
+            "is-sticky": False,
+            "sub-layer": "below",
+            "subrole": "AXStandardWindow",
+        })
+        return mock.MagicMock()
+
+    with mock.patch("yaya.subprocess.Popen", side_effect=fake_popen):
+        res = wm.sandbox_launch(lease_id=lease["lease_id"], app="Preview", wait_sec=2.0)
+
+    assert res["window"]["id"] == 99
+    assert res["computer_use_target"]["pid"] == 9999
+    assert any(r.get("label") == res["rule_label"] for r in runner.rules)
+
+    reaped = wm.sandbox_reap_all()
+    assert len(reaped["released"]) == 1
+    assert not any(r.get("label") == res["rule_label"] for r in runner.rules)
+    assert not any(w["id"] == 99 for w in runner.windows)
+
+
+def test_arrange_safety_and_presets(tmp_path):
+    wm, _ = make_wm(tmp_path)
+
+    with pytest.raises(YabaiError, match="refusing to rearrange non-leased occupied space"):
+        wm.arrange("side-by-side", space=1)
+
+    plan = wm.arrange("side-by-side", space=1, ratio=0.6, allow_occupied=True, dry_run=True)
+    assert len(plan["plan"]) == 2
+    f0 = plan["plan"][0]["target_frame"]
+    f1 = plan["plan"][1]["target_frame"]
+    assert f0["w"] == pytest.approx(895.2, abs=0.2)
+    assert f1["w"] == pytest.approx(596.8, abs=0.2)
+    assert f1["x"] == pytest.approx(f0["x"] + f0["w"] + 4.0, abs=0.2)
+
+    applied = wm.arrange("focus-and-stack", space=1, ratio=0.6, allow_occupied=True, dry_run=False)
+    assert applied["verified"] is not None
+    assert len(applied["verified"]) == 2
+
+
+def test_snapshot_save_diff_and_uuid_restore(tmp_path):
+    wm, runner = make_wm(tmp_path)
+    saved = wm.snapshot_save("baseline")
+    assert saved["windows"] == 3
+
+    for w in runner.windows:
+        if w["id"] == 20:
+            w["space"] = 1
+            w["frame"]["w"] = 400.0
+    for s in runner.spaces:
+        if s["uuid"] == "SP-2":
+            s["index"] = 5
+
+    diff = wm.snapshot_diff("baseline")
+    assert diff["drifted"] is True
+    assert any(m["id"] == 20 for m in diff["moved"])
+    assert any(r["id"] == 20 for r in diff["resized"])
+
+    restored = wm.snapshot_restore("baseline", dry_run=False)
+    assert ["window", "20", "--space", "5"] in restored["commands"]
+    w20 = next(w for w in runner.windows if w["id"] == 20)
+    assert w20["space"] == 5
+    assert w20["frame"]["w"] == 800.0
+
+
+def test_scoped_rules_protection_and_prune(tmp_path):
+    wm, runner = make_wm(tmp_path)
+    added = wm.add_agent_rule(label="my-app", app_regex="^Safari$", space=3, manage="off")
+    assert added["label"] == f"{AGENT_RULE_PREFIX}my-app"
+
+    with pytest.raises(YabaiError, match="refusing to remove non-agent rule"):
+        wm.remove_rule("barista-level-base")
+
+    pruned = wm.prune_agent_rules()
+    assert pruned["removed"] == [f"{AGENT_RULE_PREFIX}my-app"]
+    assert any(r.get("label") == "barista-level-base" for r in runner.rules)
+
+
+def test_capture_and_assert_changed_detects_pixel_delta_and_modal(tmp_path):
+    wm, runner = make_wm(tmp_path)
+    before = tmp_path / "before.png"
+    before.write_bytes(b"PNG-BEFORE")
+
+    def fake_run(cmd, **kwargs):
+        # Mock screencapture writing identical or different bytes
+        out_path = Path(cmd[-1])
+        out_path.write_bytes(b"PNG-BEFORE")
+        return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+    # No visual change & no modal -> changed=False
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        res_same = wm.assert_changed("10", before, wait_ms=0)
+    assert res_same["changed"] is False
+    assert "no visual change" in res_same["diagnosis"]
+
+    # Now add a modal sheet for same PID (500) -> dialog_appeared=True!
+    baseline_ids = {10}
+    runner.windows.append({
+        "id": 999,
+        "pid": 500,
+        "app": "Cursor",
+        "title": "Save As",
+        "space": 1,
+        "display": 1,
+        "frame": {"x": 200.0, "y": 200.0, "w": 400.0, "h": 300.0},
+        "is-visible": True,
+        "has-focus": True,
+        "is-floating": True,
+        "is-minimized": False,
+        "is-hidden": False,
+        "is-sticky": False,
+        "sub-layer": "normal",
+        "subrole": "AXSheet",
+    })
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        res_modal = wm.assert_changed("10", before, wait_ms=0, known_window_ids=baseline_ids)
+    assert res_modal["changed"] is True
+    assert res_modal["dialog_appeared"] is True
+    assert res_modal["new_dialogs"][0]["id"] == 999
+
+
+def test_wait_for_signal_matches_and_cleans_up(tmp_path):
+    wm, runner = make_wm(tmp_path)
+
+    def fire_dialog(sig_rec):
+        assert sig_rec["label"].startswith(AGENT_SIGNAL_PREFIX)
+        # Extract log path from action string and simulate yabai firing the signal asynchronously
+        action = sig_rec["action"]
+        log_path = action.split('>> "')[1].split('"')[0]
+
+        def _trigger():
+            time.sleep(0.05)
+            runner.windows.append({
+                "id": 777,
+                "pid": 500,
+                "app": "Cursor",
+                "title": "Confirm",
+                "space": 1,
+                "display": 1,
+                "frame": {"x": 100.0, "y": 100.0, "w": 300.0, "h": 200.0},
+                "is-visible": True,
+                "has-focus": True,
+                "is-floating": True,
+                "is-minimized": False,
+                "is-hidden": False,
+                "is-sticky": False,
+                "sub-layer": "normal",
+                "subrole": "AXDialog",
+            })
+            Path(log_path).write_text("777\n", encoding="utf-8")
+
+        threading.Thread(target=_trigger, daemon=True).start()
+
+    runner.on_signal_added = fire_dialog
+    res = wm.wait_for("dialog", app_regex="^Cursor$", timeout_sec=2.0)
+    assert res["matched"] is True
+    assert res["window"]["id"] == 777
+    # Signal must be removed in finally block!
+    assert runner.signals == []
+
+
+def test_ax_tree_and_ax_action_dispatch(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yabai-ax")
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1] == "tree":
+            return mock.MagicMock(
+                returncode=0,
+                stdout=json.dumps({"ax_trusted": True, "pid": 500, "window_id": 10, "node_count": 2, "nodes": []}),
+                stderr="",
+            )
+        return mock.MagicMock(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "performed": "AXPress", "matched_count": 1}),
+            stderr="",
+        )
+
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        tree = wm.ax_tree("Cursor", interactive_only=True)
+        act = wm.ax_action("10", role="AXButton", title_regex="Save")
+    assert tree["ax_trusted"] is True
+    assert tree["app"] == "Cursor"
+    assert act["ok"] is True
+
+
+def test_profile_save_apply_and_undo(tmp_path):
+    wm, runner = make_wm(tmp_path)
+    saved = wm.profile_save("my-vibe", space=1, preset="side-by-side", ratio=0.6)
+    assert saved["profile"]["apps"][0]["app"] == "Cursor"
+    assert any(p["name"] == "my-vibe" for p in wm.store.list_profiles())
+
+    # Apply profile (moves/arranges + saves automatic undo snapshot)
+    applied = wm.profile_apply("my-vibe", space=1, dry_run=False)
+    assert applied["undo_snapshot"] == "_pre_profile_my-vibe"
+    assert len(applied["placed_window_ids"]) == 2
+
+    # Undo restores the exact pre-profile snapshot
+    undone = wm.profile_undo("my-vibe", dry_run=False)
+    assert undone["errors"] == []
+    w10 = next(w for w in runner.windows if w["id"] == 10)
+    assert w10["frame"]["w"] == 1000.0
+
+
+def test_mcp_server_dispatch_and_protocol(tmp_path):
+    wm, _ = make_wm(tmp_path)
+    init = handle_request(wm, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init["result"]["serverInfo"]["name"] == "yaya-mcp"
+
+    listed = handle_request(wm, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    tool_names = {t["name"] for t in listed["result"]["tools"]}
+    assert len(TOOLS) == 4
+    assert tool_names == {"yaya_observe", "yaya_sandbox", "yaya_layout", "yaya_act"}
+
+    call = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "yaya_observe", "arguments": {"mode": "scene"}},
+    })
+    payload = json.loads(call["result"]["content"][0]["text"])
+    assert payload["eligible_sandbox_spaces"] == [3]
+    assert isinstance(payload["windows"][0]["f"], list)
+
+    prof = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "yaya_layout", "arguments": {"action": "profile_list"}},
+    })
+    assert isinstance(json.loads(prof["result"]["content"][0]["text"]), list)
+
+    err = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "nonexistent", "arguments": {}},
+    })
+    assert err["error"]["code"] == -32601
+
+
+def test_ax_tree_query_filter_and_compact(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yabai-ax")
+    fake_tree = {
+        "ax_trusted": True,
+        "pid": 500,
+        "window_id": 10,
+        "node_count": 2,
+        "nodes": [
+            {"role": "AXButton", "title": "Save", "enabled": True, "actions": ["AXPress"], "frame": {"x": 10, "y": 20, "w": 80, "h": 30, "rel_x": 10, "rel_y": 20}},
+            {"role": "AXButton", "title": "Cancel", "enabled": False, "actions": ["AXPress"], "frame": {"x": 100, "y": 20, "w": 80, "h": 30, "rel_x": 100, "rel_y": 20}},
+        ],
+    }
+    with mock.patch("yaya.subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=json.dumps(fake_tree), stderr="")):
+        res = wm.ax_tree("Cursor", interactive_only=True, query="save", compact=True)
+    assert res["count"] == 1
+    assert res["nodes"][0]["title"] == "Save"
+    assert "enabled" not in res["nodes"][0]  # default true omitted in compact mode
+    assert res["nodes"][0]["f"] == [10, 20, 80, 30]
+
+
+def test_os_guard_defers_when_launchpad_or_mission_control_active(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yabai-ax")
+    busy = json.dumps({
+        "launchpad_active": True,
+        "mission_control_active": False,
+        "safe_to_mutate_spaces": False,
+        "blockers": ["launchpad_active"],
+    })
+    with mock.patch("yaya.subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=busy, stderr="")):
+        with pytest.raises(YabaiError, match="launchpad_active"):
+            wm.wait_until_safe(timeout_sec=0.05)
+
+
+def test_sandbox_release_refuses_space_destroy_if_windows_remain(tmp_path, monkeypatch):
+    monkeypatch.setenv("YABAI_WM_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YABAI_WM_HUD", "0")
+    wm, runner = make_wm(tmp_path)
+    # Acquire creates Space 4 (by making Space 3 occupied first)
+    runner.windows.append({
+        "id": 30, "pid": 700, "app": "Finder", "title": "Home", "space": 3, "display": 1,
+        "frame": {"x": 0.0, "y": 30.0, "w": 600.0, "h": 400.0},
+        "is-visible": False, "has-focus": False, "is-floating": True, "is-minimized": False,
+        "is-hidden": False, "is-sticky": False, "sub-layer": "below", "subrole": "AXStandardWindow",
+    })
+    lease = wm.sandbox_acquire(owner="spill-guard")
+    assert lease["created_space"] is True
+    sp_idx = lease["space_index"]
+
+    # Place a stubborn window (not owned by lease) on the leased Space
+    runner.windows.append({
+        "id": 888, "pid": 8888, "app": "StubbornApp", "title": "Unsaved", "space": sp_idx, "display": 1,
+        "frame": {"x": 50.0, "y": 50.0, "w": 500.0, "h": 400.0},
+        "is-visible": False, "has-focus": False, "is-floating": True, "is-minimized": False,
+        "is-hidden": False, "is-sticky": False, "sub-layer": "below", "subrole": "AXDialog",
+    })
+
+    # Even with destroy_space=True (and close_windows=False), MUST refuse to destroy Space
+    rel = wm.sandbox_release(lease["lease_id"], destroy_space=True, close_windows=False)
+    assert any("refusing to spill onto user space" in a for a in rel["actions"])
+    assert any(s["index"] == sp_idx for s in runner.spaces)
+
+
+def test_gc_prunes_leaked_agent_signals(tmp_path, monkeypatch):
+    monkeypatch.setenv("YABAI_WM_NO_BARISTA_NOTIFY", "1")
+    wm, runner = make_wm(tmp_path)
+    runner.signals.append({"label": f"{AGENT_SIGNAL_PREFIX}deadbeef", "event": "window_created"})
+    runner.signals.append({"label": "barista-space-change", "event": "space_changed"})
+
+    orig_run = runner.run
+    def run_with_sig_list(*args, **kwargs):
+        if args[:2] == ("signal", "--list"):
+            return json.dumps(runner.signals)
+        return orig_run(*args, **kwargs)
+    runner.run = run_with_sig_list
+
+    res = wm.sandbox_gc()
+    assert res["pruned_signals"] == [f"{AGENT_SIGNAL_PREFIX}deadbeef"]
+    assert [s["label"] for s in runner.signals] == ["barista-space-change"]

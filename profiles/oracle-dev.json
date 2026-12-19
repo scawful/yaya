@@ -1,0 +1,12 @@
+{
+  "name": "oracle-dev",
+  "description": "Oracle of Secrets workflow: Yaze left, Mesen2 top-right, Emacs bottom-right (all sub-layer=below)",
+  "space": "focused",
+  "layout_preset": "tri-pane",
+  "ratio": 0.56,
+  "apps": [
+    {"app": "Yaze", "launch_if_missing": false, "sub_layer": "below"},
+    {"app": "Mesen2 OOS", "launch_if_missing": false, "sub_layer": "below"},
+    {"app": "Emacs", "launch_if_missing": false, "sub_layer": "below"}
+  ]
+}
