@@ -19,16 +19,20 @@ Agents driving macOS GUIs usually burn tokens on full-screen screenshots, hijack
 - **Visible Computer-Use Indicators (`yaya hud` + Barista Pill)**:
   - Non-activating, click-through AppKit HUD (`--mode banner` or glowing `--mode border --target <wid>`) that never steals focus or enters `Cmd+Tab`.
   - Event-driven SketchyBar/Barista trigger (`agent_sandbox_update`) with zero polling.
-- **Offscreen Window Capture (`yaya capture`) & Stuck-Agent Watchdog (`yaya assert-changed`)**: Captures a single `CGWindowID` offscreen (`screencapture -x -o -l`), measures 64×64 CoreGraphics pixel delta in ~15ms, and catches newly spawned modals/sheets (`AXDialog`, `AXSheet`).
+- **ScreenCaptureKit Capture (`yaya capture --backend auto|sck|legacy`) & Tri-Signal Watchdog (`yaya assert-changed --roi ...`)**: Captures single windows shadow-free at 2× Retina via `SCScreenshotManager` (with cross-process `capture.lock` and automatic `screencapture -l` fallback), computes ROI + full-frame pixel delta, performs semantic AX tree diffs, and detects newly spawned modals/sheets (`AXDialog`, `AXSheet`).
+- **Hybrid Grounding (`yaya som`) & Scoped Electron/Chromium AX Priming (`--prime-ax`)**: Fuses live AX interactive elements with Apple `Vision.framework` (`VNRecognizeTextRequest`) OCR in logical window points, deduplicates overlapping boxes, renders numbered `[1]`..`[N]` Set-of-Mark badges, and persists snapshot manifests for staleness-checked targeting.
+- **Toolkit Detection (`yaya toolkit`) & 4-Tier Background Input (`yaya input`)**: Classifies `native`, `electron`, `chromium`, `sdl_imgui`, `qt`, and `java` windows; routes actions safely across `ax`, `window` (`CGEventPostToPid` + field 51 + dynamically resolved `CGEventSetWindowLocation`), `focusAssisted`, and explicit policy-gated `global`.
+- **Policy Guard, Audit Journal, & Deterministic Macros (`yaya init-policy`, `yaya macro`)**: `~/.config/yaya/policy.json` blocks sensitive apps/secure fields and gates destructive labels (`--confirm-destructive`); `~/.local/state/yaya/audit.jsonl` records structured intents/results; `yaya macro record|list|replay` replays SHA-256 reviewed workflows with zero VLM tokens.
+- **Optional Experimental Virtual Display (`yaya sandbox vdisplay-status|start|stop`)**: Runtime-probed `CGVirtualDisplay` holder gated behind `allow_virtual_display` in `policy.json`.
 - **Event-Driven Signals (`yaya wait-for`)**: Auto-cleaned `yabai -m signal` waits for `window-created`, `title-change`, `dialog`, and `window-destroyed`.
-- **Semantic Accessibility Tree & Background Actions (`yaya ax-tree`, `yaya ax-action`)**: Native Swift AX walker with `_AXUIElementGetWindow` window matching, regex `--query` filtering, and background `AXPress` / `focus` / `set-value`.
+- **Semantic Accessibility Tree & Background Actions (`yaya ax-tree`, `yaya ax-action`)**: Native Swift AX walker with dynamically loaded `_AXUIElementGetWindow`, strict window resolution, `--prime-ax`, regex `--query` filtering, and background `AXPress` / `focus` / `set-value`.
 - **Declarative Layouts (`yaya arrange`), Named Workflow Profiles (`yaya profile`), & UUID Snapshots (`yaya snapshot`)**: Presets (`side-by-side`, `focus-and-stack`, `tri-pane`, `grid`, `center`, `pip`, `tile-bsp`), built-in profiles (`oracle-dev`, `review-swarm`, `studio`) with automatic pre-apply undo snapshots, and Mission Control reorder-safe rollback.
 - **Yabai Config, Smart Window/Space Controls, & Multi-Harness Wiring (`yaya config`, `yaya win`, `yaya space`, `yaya wire`)**:
   - `yaya init-config` creates `~/.config/yaya/config.json` for HUD, OS guard, and scratchpad defaults.
   - `yaya config get|set|tune|export` inspects/modifies live yabai settings and applies ergonomic tuning presets (`razor`, `airy`, `focus`, `presentation`).
   - `yaya win focus|summon|scratchpad|swap|nudge` and `yaya space switch|clean` provide fast, OS-guarded window/Space control (ideal for `skhd` leader shortcuts).
   - `yaya wire --targets cursor,claude,codex` idempotently registers the slim 4-tool MCP server across harnesses with automatic `.bak-yaya` backups.
-- **Slim 4-Tool MCP Server (`mcp_server.py`)**: Consolidates all capabilities into `yaya_observe`, `yaya_sandbox`, `yaya_layout`, and `yaya_act` (~3.8 KB total schema, compact JSON by default).
+- **Slim 4-Tool MCP Server (`mcp_server.py`)**: Consolidates all capabilities into `yaya_observe`, `yaya_sandbox`, `yaya_layout`, and `yaya_act` (<5 KB total schema, compact JSON by default).
 
 ---
 

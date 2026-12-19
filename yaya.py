@@ -15,6 +15,8 @@ Zero-dependency (stdlib Python 3.10+) wrapper around yabai + native macOS tools 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -22,6 +24,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,9 +41,161 @@ SUBLAYER_RANK = {"below": 0, "normal": 1, "above": 2}
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "yaya"
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "yaya"
 DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "config.json"
+DEFAULT_POLICY_FILE = DEFAULT_CONFIG_DIR / "policy.json"
 DEFAULT_PROFILES_DIR = DEFAULT_CONFIG_DIR / "profiles"
 BUILTIN_PROFILES_DIR = Path(__file__).resolve().parent / "profiles"
 DEFAULT_BARISTA_STATE = Path.home() / ".config" / "sketchybar" / "state.json"
+
+DEFAULT_POLICY: dict[str, Any] = {
+    "version": 1,
+    "deny_bundle_ids": [
+        "com.apple.systempreferences",
+        "com.apple.keychainaccess",
+        "com.apple.SecurityAgent",
+        "com.apple.Passwords",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+    ],
+    "deny_app_names": [
+        "System Settings",
+        "Keychain Access",
+        "SecurityAgent",
+        "Passwords",
+        "1Password",
+        "Bitwarden",
+        "KeePassXC",
+    ],
+    "destructive_title_regex": r"\b(Delete|Erase|Send|Purchase|Approve|Allow|Reset|Format)\b",
+    "allow_global_input": False,
+    "allow_virtual_display": False,
+    "audit_required": True,
+}
+
+
+def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
+    path = policy_path or Path(os.environ.get("YAYA_POLICY_FILE", str(DEFAULT_POLICY_FILE))).expanduser()
+    if not path.exists():
+        return dict(DEFAULT_POLICY)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise YabaiError(f"malformed policy file (expected JSON object): {path}")
+        merged = dict(DEFAULT_POLICY)
+        merged.update(data)
+        return merged
+    except json.JSONDecodeError as exc:
+        raise YabaiError(f"malformed policy file {path}: {exc}") from exc
+
+
+def authorize_action(
+    policy: dict[str, Any],
+    identity: dict[str, Any],
+    element: dict[str, Any] | None = None,
+    *,
+    confirm_destructive: bool = False,
+    foreground: bool = False,
+) -> None:
+    """Central policy gate enforced across ax-action, input, macro replay, and MCP."""
+    bundle = str(identity.get("bundle_id") or "").casefold()
+    app = str(identity.get("app_name") or identity.get("app") or "").casefold()
+    denied_ids = {str(v).casefold() for v in policy.get("deny_bundle_ids", [])}
+    denied_apps = {str(v).casefold() for v in policy.get("deny_app_names", [])}
+
+    if (bundle and bundle in denied_ids) or (app and app in denied_apps):
+        raise YabaiError(f"policy_denied_app: '{identity.get('app_name') or identity.get('app') or bundle}'")
+
+    elem = element or {}
+    if elem.get("subrole") == "AXSecureTextField":
+        raise YabaiError("policy_secure_field: refusing to interact with AXSecureTextField")
+
+    if foreground and not policy.get("allow_global_input", False):
+        raise YabaiError("policy_global_disabled: set allow_global_input=true in ~/.config/yaya/policy.json")
+
+    pattern = str(policy.get("destructive_title_regex") or "")
+    if pattern:
+        label = " ".join(
+            str(elem.get(k) or "")
+            for k in ("title", "description", "text", "identifier")
+        )
+        if label and re.search(pattern, label, re.IGNORECASE) and not confirm_destructive:
+            raise YabaiError(
+                f"confirmation_required: target '{label.strip()}' matches destructive_title_regex (pass --confirm-destructive)"
+            )
+
+
+def diff_ax_trees(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Compute a compact semantic diff between two unfiltered AX tree snapshots."""
+    if (before.get("pid"), before.get("window_id")) != (after.get("pid"), after.get("window_id")):
+        raise YabaiError("ax_target_changed")
+
+    old_nodes = before.get("nodes", [])
+    new_nodes = after.get("nodes", [])
+    modal_roles = {"AXSheet", "AXDialog", "AXSystemDialog"}
+
+    def _is_modal(node: dict[str, Any]) -> bool:
+        return node.get("role") in modal_roles or node.get("subrole") in modal_roles
+
+    def _is_relevant(node: dict[str, Any]) -> bool:
+        return (
+            bool(node.get("interactive", False))
+            or _is_modal(node)
+            or bool(set(node.get("actions", [])) & {"AXPress", "AXConfirm", "AXShowMenu"})
+        )
+
+    def _id_counts(nodes: list[dict[str, Any]]) -> Counter[tuple[str, str]]:
+        return Counter(
+            (str(n.get("role", "")), str(n["identifier"]))
+            for n in nodes
+            if n.get("identifier")
+        )
+
+    old_ids = _id_counts(old_nodes)
+    new_ids = _id_counts(new_nodes)
+
+    def _index(nodes: list[dict[str, Any]]) -> dict[tuple[str, str, str], dict[str, Any]]:
+        out: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for idx, n in enumerate(nodes):
+            if not _is_relevant(n):
+                continue
+            role = str(n.get("role", ""))
+            ident = str(n.get("identifier") or "")
+            pair = (role, ident)
+            if ident and max(old_ids[pair], new_ids[pair]) == 1:
+                key = ("id", role, ident)
+            else:
+                key = ("path", role, str(n.get("path", f"idx:{idx}")))
+            out[key] = n
+        return out
+
+    old = _index(old_nodes)
+    new = _index(new_nodes)
+
+    def _brief(n: dict[str, Any]) -> dict[str, Any]:
+        return {k: n[k] for k in ("role", "subrole", "identifier", "title", "path") if n.get(k)}
+
+    added = sorted(new.keys() - old.keys())
+    removed = sorted(old.keys() - new.keys())
+    changed = []
+    for k in sorted(old.keys() & new.keys()):
+        fields = [f for f in ("title", "value", "enabled") if old[k].get(f) != new[k].get(f)]
+        if fields:
+            changed.append({**_brief(new[k]), "fields": fields})
+
+    new_dialogs = [
+        _brief(n)
+        for k, n in new.items()
+        if _is_modal(n) and (k not in old or not _is_modal(old[k]))
+    ]
+    return {
+        "changed": bool(added or removed or changed or new_dialogs),
+        "added": [_brief(new[k]) for k in added[:20]],
+        "removed": [_brief(old[k]) for k in removed[:20]],
+        "changed_nodes": changed[:20],
+        "new_dialogs": new_dialogs[:10],
+        "counts": {"added": len(added), "removed": len(removed), "changed": len(changed)},
+        "partial": bool(before.get("truncated") or after.get("truncated")),
+    }
 
 DEFAULT_USER_CONFIG: dict[str, Any] = {
     "hud_enabled": True,
@@ -370,10 +525,110 @@ class StateStore:
         self.root = Path(state_dir or env_dir or DEFAULT_STATE_DIR).expanduser()
         self.leases_path = self.root / "leases.json"
         self.activity_path = self.root / "activity.json"
+        self.audit_path = self.root / "audit.jsonl"
+        self.vdisplays_path = self.root / "vdisplays.json"
+        self.macro_session_path = self.root / "macro_recording.json"
         self.snapshots_dir = self.root / "snapshots"
         self.captures_dir = self.root / "captures"
+        self.som_dir = self.root / "som"
+        self.macros_dir = self.root / "macros"
         env_prof = os.environ.get("YAYA_PROFILES_DIR") or os.environ.get("YABAI_WM_PROFILES_DIR")
         self.profiles_dir = Path(profiles_dir or env_prof or DEFAULT_PROFILES_DIR).expanduser()
+
+    @contextmanager
+    def capture_lock(self, timeout: float = 6.0):
+        """Cross-process non-blocking flock with deadline so concurrent SCK captures never hang."""
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_file = self.root / "capture.lock"
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise YabaiError("capture_busy: another capture held capture.lock past deadline")
+                    time.sleep(0.04)
+            yield
+        finally:
+            os.close(fd)
+
+    def append_audit(self, event: dict[str, Any]) -> None:
+        """Append one structured JSONL record with flock + O_APPEND + fsync (never logs raw values/secrets)."""
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        rec = {
+            "v": 1,
+            "ts_ns": time.time_ns(),
+            "event_id": uuid.uuid4().hex[:12],
+            **event,
+        }
+        payload = (json.dumps(rec, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        fd = os.open(
+            self.audit_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            view = memoryview(payload)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("audit write failed")
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def save_som_manifest(self, snapshot_id: str, payload: dict[str, Any]) -> Path:
+        self.som_dir.mkdir(parents=True, exist_ok=True)
+        path = self.som_dir / f"{_slugify(snapshot_id)}.json"
+        self._atomic_write_json(path, payload)
+        return path
+
+    def load_som_manifest(self, snapshot_id: str) -> dict[str, Any]:
+        path = self.som_dir / f"{_slugify(snapshot_id)}.json"
+        if not path.exists():
+            raise YabaiError(f"SoM snapshot not found: {snapshot_id}")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def macro_path(self, name: str) -> Path:
+        return self.macros_dir / f"{_slugify(name)}.json"
+
+    def save_macro(self, name: str, payload: dict[str, Any]) -> tuple[Path, str]:
+        self.macros_dir.mkdir(parents=True, exist_ok=True)
+        path = self.macro_path(name)
+        self._atomic_write_json(path, payload)
+        return path, _sha256_file(path)
+
+    def load_macro_with_hash(self, name: str) -> tuple[dict[str, Any], str]:
+        path = self.macro_path(name)
+        if not path.exists():
+            raise YabaiError(f"macro not found: {name}")
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw.decode("utf-8")), digest
+
+    def list_macros(self) -> list[dict[str, Any]]:
+        if not self.macros_dir.exists():
+            return []
+        out = []
+        for path in sorted(self.macros_dir.glob("*.json")):
+            try:
+                raw = path.read_bytes()
+                data = json.loads(raw.decode("utf-8"))
+                out.append({
+                    "name": data.get("name", path.stem),
+                    "bundle_id": data.get("bundle_id", ""),
+                    "steps": len(data.get("steps", [])),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "path": str(path),
+                })
+            except (OSError, json.JSONDecodeError):
+                continue
+        return out
 
     def set_activity(
         self,
@@ -529,13 +784,65 @@ class YabaiWM:
         barista_state_path: Path | None = None,
         ax_bin: str | None = None,
         config_path: Path | None = None,
+        policy_path: Path | None = None,
     ):
         self.runner = runner or YabaiRunner()
         self.store = store or StateStore()
         self.barista_state_path = barista_state_path
         self.ax_bin = ax_bin if ax_bin is not None else find_ax_helper()
         self.config_path = config_path
+        self.policy_path = policy_path
         self.user_config = load_user_config(config_path)
+        self._toolkit_cache: dict[tuple[int, str], dict[str, Any]] = {}
+
+    def get_policy(self) -> dict[str, Any]:
+        return load_policy(self.policy_path)
+
+    def init_policy(self, force: bool = False) -> dict[str, Any]:
+        path = self.policy_path or Path(os.environ.get("YAYA_POLICY_FILE", str(DEFAULT_POLICY_FILE))).expanduser()
+        if path.exists() and not force:
+            return {"path": str(path), "created": False, "policy": load_policy(path)}
+        StateStore._atomic_write_json(path, DEFAULT_POLICY)
+        return {"path": str(path), "created": True, "policy": dict(DEFAULT_POLICY)}
+
+    def _audit(self, event: dict[str, Any]) -> None:
+        try:
+            self.store.append_audit(event)
+        except OSError as exc:
+            if self.get_policy().get("audit_required", True):
+                raise YabaiError(f"audit_log_failed: {exc}") from exc
+
+    def toolkit_info(self, target: str) -> dict[str, Any]:
+        info = self.inspect_window(target)
+        win = info["window"]
+        key = (int(win["pid"]), str(win["app"]))
+        if key in self._toolkit_cache:
+            return {**self._toolkit_cache[key], "window_id": win["id"]}
+        if self.ax_bin:
+            try:
+                proc = subprocess.run(
+                    [self.ax_bin, "toolkit", "--pid", str(win["pid"])],
+                    text=True,
+                    capture_output=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    self._toolkit_cache[key] = data
+                    return {**data, "window_id": win["id"]}
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                pass
+        fallback = {
+            "pid": win["pid"],
+            "toolkit": "unknown",
+            "bundle_id": "",
+            "app_name": win["app"],
+            "supported_tiers": ["ax"],
+            "window_location_symbol": False,
+        }
+        self._toolkit_cache[key] = fallback
+        return {**fallback, "window_id": win["id"]}
 
     # ---- OS-State Safety Gate & Native Visual HUD ----
 
@@ -1094,9 +1401,10 @@ class YabaiWM:
             },
         }
 
-    def inspect_window(self, target: str) -> dict[str, Any]:
+    def inspect_window(self, target: str, *, strict: bool = False) -> dict[str, Any]:
         scene = self.build_scene()
-        if str(target).isdecimal():
+        is_numeric = str(target).isdecimal()
+        if is_numeric:
             wid = int(target)
             matches = [w for w in scene["windows"] if w["id"] == wid]
         else:
@@ -1107,6 +1415,9 @@ class YabaiWM:
             ]
         if not matches:
             raise YabaiError(f"no window matching '{target}'")
+        if strict and not is_numeric and len(matches) > 1:
+            ids = [m["id"] for m in matches]
+            raise YabaiError(f"ambiguous_target: '{target}' matched {len(matches)} windows {ids}; specify window ID")
         win = matches[0]
         return {
             "window": win,
@@ -1123,9 +1434,15 @@ class YabaiWM:
             },
         }
 
-    # ---- #1 Offscreen Window-ID Capture & #6 Pixel-Delta Watchdog ----
+    # ---- #1 Offscreen Window-ID Capture (SCK + legacy) & #6 Tri-Signal Watchdog ----
 
-    def diff_images(self, before_path: str | Path, after_path: str | Path, min_delta_pct: float = 0.5) -> dict[str, Any]:
+    def diff_images(
+        self,
+        before_path: str | Path,
+        after_path: str | Path,
+        min_delta_pct: float = 0.5,
+        roi: str | None = None,
+    ) -> dict[str, Any]:
         b_path = Path(before_path).expanduser()
         a_path = Path(after_path).expanduser()
         if not b_path.exists():
@@ -1134,8 +1451,11 @@ class YabaiWM:
             raise YabaiError(f"after image not found: {a_path}")
 
         if self.ax_bin:
+            cmd = [self.ax_bin, "diff-images", str(b_path), str(a_path), "--min-delta-pct", str(min_delta_pct)]
+            if roi:
+                cmd += ["--roi", roi]
             proc = subprocess.run(
-                [self.ax_bin, "diff-images", str(b_path), str(a_path), "--min-delta-pct", str(min_delta_pct)],
+                cmd,
                 text=True,
                 capture_output=True,
                 timeout=5.0,
@@ -1143,8 +1463,13 @@ class YabaiWM:
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return json.loads(proc.stdout)
+            if roi:
+                raise YabaiError(f"roi_diff_failed: {proc.stdout.strip() or proc.stderr.strip()}")
 
-        # Fallback: exact SHA-256 comparison
+        if roi:
+            raise YabaiError("roi_unavailable: yaya-ax binary required for ROI pixel verification")
+
+        # Fallback: exact SHA-256 comparison (only when no ROI was requested)
         h1 = _sha256_file(b_path)
         h2 = _sha256_file(a_path)
         return {
@@ -1153,6 +1478,7 @@ class YabaiWM:
             "sha256_before": h1,
             "sha256_after": h2,
             "fallback_mode": "sha256",
+            "decision_basis": "sha256",
         }
 
     def capture_window(
@@ -1162,7 +1488,11 @@ class YabaiWM:
         max_width: int | None = None,
         diff_against: str | Path | None = None,
         min_delta_pct: float = 0.5,
+        backend: str = "auto",
+        roi: str | None = None,
     ) -> dict[str, Any]:
+        if backend not in ("auto", "sck", "legacy"):
+            raise YabaiError(f"unsupported capture backend: {backend}")
         info = self.inspect_window(target)
         win = info["window"]
         wid = win["id"]
@@ -1175,41 +1505,156 @@ class YabaiWM:
             stamp = int(time.time() * 1000)
             dest = self.store.captures_dir / f"win-{wid}-{stamp}.png"
 
-        sc_bin = shutil.which("screencapture") or "/usr/sbin/screencapture"
-        proc = subprocess.run(
-            [sc_bin, "-x", "-o", "-l", str(wid), str(dest)],
-            text=True,
-            capture_output=True,
-            timeout=5.0,
-            check=False,
-        )
-        if proc.returncode != 0 or not dest.exists():
-            raise YabaiError(
-                f"screencapture failed for window {wid}: {proc.stderr.strip() or 'check Screen Recording permission'}"
-            )
+        fd, tmp_str = tempfile.mkstemp(prefix=".yaya-cap-", suffix=".png", dir=dest.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_str)
+        tmp_path.unlink(missing_ok=True)
 
-        if max_width and max_width > 0:
-            sips = shutil.which("sips") or "/usr/bin/sips"
-            subprocess.run(
-                [sips, "-Z", str(int(max_width)), str(dest)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                check=False,
-            )
+        used_backend = "legacy"
+        sck_meta: dict[str, Any] = {}
+
+        try:
+            with self.store.capture_lock():
+                sck_ok = False
+                if backend in ("auto", "sck") and self.ax_bin:
+                    try:
+                        proc = subprocess.run(
+                            [self.ax_bin, "capture", "--pid", str(win["pid"]), "--window-id", str(wid), "--out", str(tmp_path)],
+                            text=True,
+                            capture_output=True,
+                            timeout=6.0,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                            sck_ok = True
+                            used_backend = "sck"
+                            if proc.stdout.strip():
+                                try:
+                                    sck_meta = json.loads(proc.stdout)
+                                except json.JSONDecodeError:
+                                    sck_meta = {}
+                        elif backend == "sck":
+                            raise YabaiError(f"sck capture failed for window {wid}: {proc.stdout.strip() or proc.stderr.strip()}")
+                    except subprocess.TimeoutExpired:
+                        if backend == "sck":
+                            raise YabaiError(f"sck capture timed out for window {wid}")
+                elif backend == "sck":
+                    raise YabaiError("sck backend requires compiled yaya-ax binary")
+
+                if not sck_ok:
+                    sc_bin = shutil.which("screencapture") or "/usr/sbin/screencapture"
+                    proc = subprocess.run(
+                        [sc_bin, "-x", "-o", "-l", str(wid), str(tmp_path)],
+                        text=True,
+                        capture_output=True,
+                        timeout=5.0,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+                        raise YabaiError(
+                            f"screencapture failed for window {wid}: {proc.stderr.strip() or 'check Screen Recording permission'}"
+                        )
+                    used_backend = "legacy"
+
+            if max_width and max_width > 0:
+                sips = shutil.which("sips") or "/usr/bin/sips"
+                subprocess.run(
+                    [sips, "-Z", str(int(max_width)), str(tmp_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+
+            os.replace(tmp_path, dest)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
         result: dict[str, Any] = {
             "window_id": wid,
             "pid": win["pid"],
             "app": win["app"],
             "space": win["space"],
+            "backend": used_backend,
             "path": str(dest),
             "bytes": dest.stat().st_size,
             "sha256": _sha256_file(dest),
         }
+        for k in ("width_px", "height_px", "width_pt", "height_pt", "scale"):
+            if k in sck_meta:
+                result[k] = sck_meta[k]
         if diff_against:
-            result["diff"] = self.diff_images(diff_against, dest, min_delta_pct=min_delta_pct)
+            result["diff"] = self.diff_images(diff_against, dest, min_delta_pct=min_delta_pct, roi=roi)
+        self._audit({"event": "capture", "wid": wid, "pid": win["pid"], "backend": used_backend, "bytes": result["bytes"]})
         return result
+
+    def som(
+        self,
+        target: str,
+        *,
+        out_path: str | Path | None = None,
+        ocr: str = "fast",
+        prime_ax: bool = False,
+        backend: str = "auto",
+        max_width: int | None = None,
+    ) -> dict[str, Any]:
+        """Capture a window and run Vision.framework OCR + AX Set-of-Mark grounding."""
+        ax_bin = self._require_ax_bin()
+        if ocr not in ("fast", "accurate"):
+            raise YabaiError(f"unsupported ocr level: {ocr} (use fast|accurate)")
+        info = self.inspect_window(target)
+        win = info["window"]
+        wid = win["id"]
+        frame = win["frame"]
+
+        raw_cap = self.capture_window(str(wid), backend=backend, max_width=max_width)
+        snap_id = uuid.uuid4().hex[:12]
+        if out_path:
+            marked = Path(out_path).expanduser()
+            marked.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self.store.captures_dir.mkdir(parents=True, exist_ok=True)
+            marked = self.store.captures_dir / f"som-{wid}-{snap_id}.png"
+
+        w_pt = raw_cap.get("width_pt", frame["w"])
+        h_pt = raw_cap.get("height_pt", frame["h"])
+        cmd = [
+            ax_bin, "som",
+            "--pid", str(win["pid"]),
+            "--window-id", str(wid),
+            "--image", raw_cap["path"],
+            "--out", str(marked),
+            "--width-pt", str(w_pt),
+            "--height-pt", str(h_pt),
+            "--ocr", ocr,
+        ]
+        if prime_ax:
+            cmd.append("--prime-ax")
+
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=15.0, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise YabaiError(f"yaya-ax som failed: {proc.stdout.strip() or proc.stderr.strip()}")
+        data = json.loads(proc.stdout)
+        manifest = {
+            "snapshot": snap_id,
+            "created_at": time.time(),
+            "window_id": wid,
+            "pid": win["pid"],
+            "app": win["app"],
+            "space": win["space"],
+            "frame": frame,
+            "raw_path": raw_cap["path"],
+            "path": str(marked),
+            "backend": raw_cap["backend"],
+            "ax_available": data.get("ax_available", False),
+            "width_pt": data.get("width_pt", w_pt),
+            "height_pt": data.get("height_pt", h_pt),
+            "count": data.get("count", len(data.get("elements", []))),
+            "elements": data.get("elements", []),
+        }
+        self.store.save_som_manifest(snap_id, manifest)
+        return manifest
 
     def assert_changed(
         self,
@@ -1219,6 +1664,10 @@ class YabaiWM:
         min_delta_pct: float = 0.5,
         out_path: str | Path | None = None,
         known_window_ids: set[int] | None = None,
+        *,
+        roi: str | None = None,
+        before_ax: dict[str, Any] | None = None,
+        expect: str | None = None,
     ) -> dict[str, Any]:
         info = self.inspect_window(target)
         win = info["window"]
@@ -1237,42 +1686,73 @@ class YabaiWM:
             out_path=out_path,
             diff_against=before_path,
             min_delta_pct=min_delta_pct,
+            roi=roi,
         )
         current_windows = self.runner.query("query", "--windows") or []
         new_dialogs = []
+        new_windows = []
         for w in current_windows:
-            if w.get("pid") != pid:
+            if w.get("pid") != pid or w["id"] in baseline_ids:
                 continue
             subrole = str(w.get("subrole", ""))
             is_modal = subrole in ("AXDialog", "AXSheet", "AXFloatingWindow", "AXSystemDialog")
-            if w["id"] not in baseline_ids or (is_modal and w["id"] != win["id"]):
-                new_dialogs.append({
-                    "id": w["id"],
-                    "app": w.get("app", ""),
-                    "title": w.get("title", ""),
-                    "subrole": subrole,
-                    "space": w.get("space"),
-                })
+            rec = {
+                "id": w["id"],
+                "app": w.get("app", ""),
+                "title": w.get("title", ""),
+                "subrole": subrole,
+                "space": w.get("space"),
+            }
+            if is_modal:
+                new_dialogs.append(rec)
+            else:
+                new_windows.append(rec)
+
+        ax_diff = None
+        ax_changed = False
+        if before_ax is not None and self.ax_bin:
+            try:
+                after_ax = self.ax_tree(str(win["id"]), interactive_only=False, compact=False)
+                ax_diff = diff_ax_trees(before_ax, after_ax)
+                ax_changed = bool(ax_diff.get("changed", False))
+            except YabaiError:
+                ax_diff = {"error": "after_ax_unavailable"}
 
         diff = after.get("diff", {})
         visual_changed = bool(diff.get("changed", False))
-        dialog_appeared = len(new_dialogs) > 0
-        changed = visual_changed or dialog_appeared
+        dialog_appeared = len(new_dialogs) > 0 or bool(ax_diff and ax_diff.get("new_dialogs"))
+        changed = visual_changed or dialog_appeared or ax_changed
+
+        verified = changed
+        if expect == "dialog":
+            verified = dialog_appeared
+        elif expect == "roi":
+            verified = bool(diff.get("roi_changed", visual_changed))
+        elif expect == "ax":
+            verified = ax_changed
 
         if dialog_appeared:
-            diagnosis = f"new modal/dialog window detected (id={new_dialogs[0]['id']}, subrole={new_dialogs[0]['subrole']})"
+            diagnosis = "new modal/dialog window detected"
+        elif ax_changed:
+            diagnosis = f"semantic AX change confirmed ({ax_diff.get('counts')})"
         elif visual_changed:
-            diagnosis = f"visual change confirmed (delta={diff.get('delta_pct')}%)"
+            basis = diff.get("decision_basis", "full")
+            pct = diff.get("roi_delta_pct") if basis == "roi" else diff.get("delta_pct")
+            diagnosis = f"visual change confirmed via {basis} (delta={pct}%)"
         else:
-            diagnosis = f"no visual change after {wait_ms}ms (delta={diff.get('delta_pct', 0.0)}% < {min_delta_pct}%)"
+            diagnosis = f"no visual change after {wait_ms}ms"
 
         return {
             "window_id": win["id"],
             "changed": changed,
+            "verified": verified,
             "visual_changed": visual_changed,
+            "ax_changed": ax_changed,
             "dialog_appeared": dialog_appeared,
             "pixel_delta": diff,
+            "ax_diff": ax_diff,
             "new_dialogs": new_dialogs,
+            "new_windows": new_windows,
             "after_path": after["path"],
             "diagnosis": diagnosis,
         }
@@ -1401,9 +1881,11 @@ class YabaiWM:
         max_nodes: int = 300,
         query: str | None = None,
         compact: bool = False,
+        prime_ax: bool = False,
+        strict: bool = False,
     ) -> dict[str, Any]:
         ax_bin = self._require_ax_bin()
-        info = self.inspect_window(target)
+        info = self.inspect_window(target, strict=strict)
         win = info["window"]
         cmd = [
             ax_bin, "tree",
@@ -1414,9 +1896,13 @@ class YabaiWM:
         ]
         if interactive_only:
             cmd.append("--interactive-only")
+        if prime_ax:
+            cmd.append("--prime-ax")
+        if strict:
+            cmd.append("--strict")
         proc = subprocess.run(cmd, text=True, capture_output=True, timeout=8.0, check=False)
         if proc.returncode != 0:
-            raise YabaiError(f"yabai-ax tree failed: {proc.stdout.strip() or proc.stderr.strip()}")
+            raise YabaiError(f"yaya-ax tree failed: {proc.stdout.strip() or proc.stderr.strip()}")
         data = json.loads(proc.stdout)
         data["app"] = win["app"]
         data["space"] = win["space"]
@@ -1435,6 +1921,18 @@ class YabaiWM:
             return compact_ax_tree(data)
         return data
 
+    def _record_macro_step_if_active(self, window_id: int, step: dict[str, Any]) -> None:
+        if not self.store.macro_session_path.exists():
+            return
+        try:
+            sess = json.loads(self.store.macro_session_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if int(sess.get("window_id", -1)) != int(window_id):
+            return
+        sess.setdefault("steps", []).append(step)
+        StateStore._atomic_write_json(self.store.macro_session_path, sess)
+
     def ax_action(
         self,
         target: str,
@@ -1444,10 +1942,26 @@ class YabaiWM:
         action: str = "AXPress",
         value: str | None = None,
         index: int = 0,
+        *,
+        prime_ax: bool = False,
+        confirm_destructive: bool = False,
+        strict: bool = False,
     ) -> dict[str, Any]:
         ax_bin = self._require_ax_bin()
-        info = self.inspect_window(target)
+        info = self.inspect_window(target, strict=strict)
         win = info["window"]
+        policy = self.get_policy()
+        identity = self.toolkit_info(str(win["id"]))
+        elem_hint = {"title": title_regex or "", "identifier": identifier or "", "role": role or ""}
+        try:
+            authorize_action(policy, identity, elem_hint, confirm_destructive=confirm_destructive)
+        except YabaiError as exc:
+            self._audit({"event": "policy.denied", "wid": win["id"], "app": win["app"], "reason": str(exc)})
+            raise
+
+        op_id = uuid.uuid4().hex[:10]
+        self._audit({"event": "input.intent", "op_id": op_id, "wid": win["id"], "app": win["app"], "op": action, "tier": "ax"})
+
         cmd = [
             ax_bin, "action",
             "--pid", str(win["pid"]),
@@ -1463,6 +1977,11 @@ class YabaiWM:
             cmd += ["--identifier", identifier]
         if value is not None:
             cmd += ["--value", value]
+        if prime_ax:
+            cmd.append("--prime-ax")
+        if strict:
+            cmd.append("--strict")
+
         self.store.set_activity(
             f"{win['app']} · {action}",
             space=win["space"],
@@ -1473,10 +1992,337 @@ class YabaiWM:
         try:
             proc = subprocess.run(cmd, text=True, capture_output=True, timeout=8.0, check=False)
             if proc.returncode != 0:
-                raise YabaiError(f"yabai-ax action failed: {proc.stdout.strip() or proc.stderr.strip()}")
-            return json.loads(proc.stdout)
+                self._audit({"event": "input.result", "op_id": op_id, "wid": win["id"], "ok": False, "tier": "ax"})
+                raise YabaiError(f"yaya-ax action failed: {proc.stdout.strip() or proc.stderr.strip()}")
+            res = json.loads(proc.stdout)
+            self._audit({"event": "input.result", "op_id": op_id, "wid": win["id"], "ok": bool(res.get("ok")), "tier": "ax"})
+            if res.get("ok"):
+                selector = {k: v for k, v in (("role", role), ("title", title_regex), ("identifier", identifier)) if v}
+                if selector:
+                    self._record_macro_step_if_active(win["id"], {"op": action, "selector": selector, "tier": "ax"})
+            return res
         finally:
             self.store.clear_activity()
+
+    def input_action(
+        self,
+        target: str,
+        op: str,
+        *,
+        tier: str = "auto",
+        role: str | None = None,
+        title_regex: str | None = None,
+        identifier: str | None = None,
+        value: str | None = None,
+        index: int = 0,
+        snapshot: str | None = None,
+        mark: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        keycode: int | None = None,
+        flags: str | None = None,
+        foreground: bool = False,
+        confirm_destructive: bool = False,
+        prime_ax: bool = False,
+    ) -> dict[str, Any]:
+        """Unified 4-tier input router (`ax` -> `window` -> `focusAssisted` -> explicit `global`)."""
+        ax_ops = {"press", "showMenu", "setValue", "replaceSelection", "focus", "AXPress", "AXShowMenu", "AXConfirm"}
+        if op in ax_ops:
+            return self.ax_action(
+                target=target,
+                role=role,
+                title_regex=title_regex,
+                identifier=identifier,
+                action=op,
+                value=value,
+                index=index,
+                prime_ax=prime_ax,
+                confirm_destructive=confirm_destructive,
+                strict=True,
+            )
+
+        if op not in ("click", "doubleClick", "key"):
+            raise YabaiError(f"unsupported input op: {op}")
+
+        ax_bin = self._require_ax_bin()
+        info = self.inspect_window(target, strict=True)
+        win = info["window"]
+        wid = win["id"]
+        frame = win["frame"]
+        policy = self.get_policy()
+        identity = self.toolkit_info(str(wid))
+
+        resolved_elem: dict[str, Any] = {}
+        eff_x, eff_y = x, y
+        if mark is not None:
+            if not snapshot:
+                raise YabaiError("snapshot ID required when using --mark")
+            manifest = self.store.load_som_manifest(snapshot)
+            if int(manifest.get("window_id", -1)) != int(wid) or int(manifest.get("pid", -1)) != int(win["pid"]):
+                raise YabaiError("stale_som_snapshot: snapshot belongs to a different window/process")
+            m_frame = manifest.get("frame") or {}
+            if any(abs(float(m_frame.get(k, 0)) - float(frame[k])) > 4.0 for k in ("x", "y", "w", "h")):
+                raise YabaiError("stale_som_snapshot: window moved or resized since SoM capture; re-ground")
+            hit = next((e for e in manifest.get("elements", []) if int(e.get("id", -1)) == int(mark)), None)
+            if hit is None:
+                raise YabaiError(f"SoM mark {mark} not found in snapshot {snapshot}")
+            resolved_elem = hit
+            eff_x, eff_y = float(hit["center_rel"][0]), float(hit["center_rel"][1])
+
+        try:
+            authorize_action(
+                policy,
+                identity,
+                resolved_elem,
+                confirm_destructive=confirm_destructive,
+                foreground=foreground,
+            )
+        except YabaiError as exc:
+            self._audit({"event": "policy.denied", "wid": wid, "app": win["app"], "reason": str(exc)})
+            raise
+
+        op_id = uuid.uuid4().hex[:10]
+        self._audit({"event": "input.intent", "op_id": op_id, "wid": wid, "app": win["app"], "op": op, "tier": tier})
+
+        cmd = [
+            ax_bin, "input",
+            "--pid", str(win["pid"]),
+            "--window-id", str(wid),
+            "--op", op,
+            "--tier", tier,
+            "--win-x", str(frame["x"]),
+            "--win-y", str(frame["y"]),
+            "--win-w", str(frame["w"]),
+            "--win-h", str(frame["h"]),
+        ]
+        if eff_x is not None and eff_y is not None:
+            cmd += ["--x", str(eff_x), "--y", str(eff_y)]
+        if keycode is not None:
+            cmd += ["--keycode", str(keycode)]
+        if flags:
+            cmd += ["--flags", flags]
+        if foreground:
+            cmd.append("--foreground")
+
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=6.0, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            self._audit({"event": "input.result", "op_id": op_id, "wid": wid, "ok": False, "tier": tier})
+            raise YabaiError(f"yaya-ax input failed: {proc.stdout.strip() or proc.stderr.strip()}")
+        res = json.loads(proc.stdout)
+        self._audit({
+            "event": "input.result",
+            "op_id": op_id,
+            "wid": wid,
+            "ok": bool(res.get("ok")),
+            "tier": res.get("delivery_method"),
+            "dispatch_status": res.get("dispatch_status"),
+        })
+        if res.get("ok") and resolved_elem and resolved_elem.get("src") == "ocr":
+            b = resolved_elem.get("bbox", [0, 0, 1, 1])
+            w_pt = max(1.0, float(frame["w"]))
+            h_pt = max(1.0, float(frame["h"]))
+            self._record_macro_step_if_active(
+                wid,
+                {
+                    "op": op,
+                    "selector": {
+                        "src": "ocr",
+                        "text": resolved_elem.get("text", ""),
+                        "bbox_norm": [round(b[0] / w_pt, 4), round(b[1] / h_pt, 4), round(b[2] / w_pt, 4), round(b[3] / h_pt, 4)],
+                    },
+                    "tier": res.get("delivery_method") or tier,
+                },
+            )
+        return res
+
+    # ---- Track 3: Experimental Virtual Display Holder (`sandbox vdisplay-*`) ----
+
+    def _read_vdisplays(self) -> dict[str, dict[str, Any]]:
+        if not self.store.vdisplays_path.exists():
+            return {}
+        try:
+            data = json.loads(self.store.vdisplays_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def vdisplay_start(self, lease_id: str, width: int = 1280, height: int = 720) -> dict[str, Any]:
+        policy = self.get_policy()
+        if not policy.get("allow_virtual_display", False):
+            raise YabaiError(
+                "policy_virtual_display_disabled: experimental CGVirtualDisplay is disabled by default "
+                "(set allow_virtual_display=true in ~/.config/yaya/policy.json)"
+            )
+        ax_bin = self._require_ax_bin()
+        leases = self.store.read_leases()
+        if lease_id not in leases:
+            raise YabaiError(f"unknown lease_id: {lease_id}")
+        ready_file = self.store.root / f"vdisp-{_slugify(lease_id)}.ready.json"
+        ready_file.unlink(missing_ok=True)
+        serial = (abs(hash(lease_id)) % 9000) + 1000
+        proc = subprocess.Popen(
+            [
+                ax_bin, "vdisplay",
+                "--serial", str(serial),
+                "--width", str(width),
+                "--height", str(height),
+                "--ready-file", str(ready_file),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.time() + 4.0
+        while time.time() <= deadline:
+            if ready_file.exists():
+                rec = json.loads(ready_file.read_text(encoding="utf-8"))
+                rec["lease_id"] = lease_id
+                rec["holder_pid"] = proc.pid
+                vds = self._read_vdisplays()
+                vds[lease_id] = rec
+                StateStore._atomic_write_json(self.store.vdisplays_path, vds)
+                self._audit({"event": "vdisplay.start", "lease_id": lease_id, "display_id": rec.get("display_id"), "pid": proc.pid})
+                return rec
+            if proc.poll() is not None:
+                raise YabaiError(f"vdisplay holder exited early (rc={proc.returncode})")
+            time.sleep(0.1)
+        proc.terminate()
+        raise YabaiError("vdisplay startup timed out")
+
+    def vdisplay_status(self, lease_id: str | None = None) -> dict[str, Any]:
+        vds = self._read_vdisplays()
+        probe = {}
+        if self.ax_bin:
+            proc = subprocess.run([self.ax_bin, "vdisplay", "--probe"], text=True, capture_output=True, timeout=3.0, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                probe = json.loads(proc.stdout)
+        items = {}
+        for lid, rec in vds.items():
+            if lease_id and lid != lease_id:
+                continue
+            items[lid] = {**rec, "alive": _pid_alive(rec.get("holder_pid"))}
+        return {"policy_enabled": bool(self.get_policy().get("allow_virtual_display", False)), "probe": probe, "holders": items}
+
+    def vdisplay_stop(self, lease_id: str) -> dict[str, Any]:
+        vds = self._read_vdisplays()
+        rec = vds.pop(lease_id, None)
+        if rec is None:
+            return {"lease_id": lease_id, "stopped": False, "reason": "not_running"}
+        pid = rec.get("holder_pid")
+        if pid and _pid_alive(pid):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+        StateStore._atomic_write_json(self.store.vdisplays_path, vds)
+        self._audit({"event": "vdisplay.stop", "lease_id": lease_id, "pid": pid})
+        return {"lease_id": lease_id, "stopped": True, "pid": pid}
+
+    # ---- Track 5: Deterministic UI Macros (`yaya macro record|list|replay`) ----
+
+    def macro_record(self, name: str, target: str | None = None, stop: bool = False) -> dict[str, Any]:
+        if stop:
+            if not self.store.macro_session_path.exists():
+                raise YabaiError("no active macro recording session")
+            sess = json.loads(self.store.macro_session_path.read_text(encoding="utf-8"))
+            self.store.macro_session_path.unlink(missing_ok=True)
+            macro_name = name or sess["name"]
+            payload = {
+                "version": 1,
+                "name": macro_name,
+                "bundle_id": sess.get("bundle_id", ""),
+                "app": sess.get("app", ""),
+                "steps": sess.get("steps", []),
+            }
+            path, digest = self.store.save_macro(macro_name, payload)
+            return {"name": macro_name, "path": str(path), "steps": len(payload["steps"]), "sha256": digest}
+
+        if not target:
+            raise YabaiError("--target required to start macro recording")
+        info = self.inspect_window(target, strict=True)
+        win = info["window"]
+        ident = self.toolkit_info(str(win["id"]))
+        sess = {
+            "name": name,
+            "window_id": win["id"],
+            "app": win["app"],
+            "bundle_id": ident.get("bundle_id", ""),
+            "started_at": time.time(),
+            "steps": [],
+        }
+        StateStore._atomic_write_json(self.store.macro_session_path, sess)
+        return {"recording": True, "name": name, "window_id": win["id"], "bundle_id": sess["bundle_id"]}
+
+    def macro_list(self) -> list[dict[str, Any]]:
+        return self.store.list_macros()
+
+    def macro_replay(
+        self,
+        name: str,
+        target: str,
+        *,
+        review_sha256: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        macro, digest = self.store.load_macro_with_hash(name)
+        if not dry_run:
+            if not review_sha256:
+                raise YabaiError(
+                    f"macro_review_required: inspect {self.store.macro_path(name)} and pass --review-sha256 {digest}"
+                )
+            if review_sha256.strip().lower() != digest.lower():
+                raise YabaiError(f"macro_hash_mismatch: expected {digest}, got {review_sha256}")
+
+        info = self.inspect_window(target, strict=True)
+        win = info["window"]
+        wid = win["id"]
+        ident = self.toolkit_info(str(wid))
+        expected_bundle = str(macro.get("bundle_id") or "")
+        actual_bundle = str(ident.get("bundle_id") or "")
+        if expected_bundle and actual_bundle and expected_bundle.casefold() != actual_bundle.casefold():
+            raise YabaiError(f"macro_bundle_mismatch: macro expects '{expected_bundle}', target is '{actual_bundle}'")
+
+        policy = self.get_policy()
+        steps = macro.get("steps", [])
+        results = []
+        for idx, step in enumerate(steps):
+            sel = step.get("selector") or {}
+            op = str(step.get("op", ""))
+            tier = str(step.get("tier", "ax"))
+            # Policy is always re-enforced at replay time; destructive confirmation is never persisted
+            authorize_action(policy, ident, sel, confirm_destructive=False, foreground=False)
+            if dry_run:
+                results.append({"step": idx, "op": op, "selector": sel, "tier": tier, "dry_run": True})
+                continue
+            if sel.get("src") == "ocr":
+                som_res = self.som(str(wid), ocr="fast")
+                needle = str(sel.get("text", "")).casefold()
+                matches = [e for e in som_res.get("elements", []) if str(e.get("text", "")).casefold() == needle]
+                if len(matches) != 1:
+                    raise YabaiError(f"macro_step_{idx}_ambiguous_ocr: expected 1 match for '{needle}', got {len(matches)}")
+                step_res = self.input_action(
+                    str(wid),
+                    op,
+                    tier=tier,
+                    snapshot=som_res["snapshot"],
+                    mark=int(matches[0]["id"]),
+                )
+            else:
+                step_res = self.input_action(
+                    str(wid),
+                    op,
+                    tier="ax",
+                    role=sel.get("role"),
+                    title_regex=sel.get("title"),
+                    identifier=sel.get("identifier"),
+                    value=step.get("value"),
+                )
+            if not step_res.get("ok"):
+                raise YabaiError(f"macro_step_{idx}_failed: {step_res}")
+            results.append({"step": idx, "op": op, "ok": True, "delivery_method": step_res.get("delivery_method", tier)})
+
+        self._audit({"event": "macro.replay", "name": name, "wid": wid, "dry_run": dry_run, "steps": len(results)})
+        return {"name": name, "sha256": digest, "window_id": wid, "dry_run": dry_run, "results": results}
 
     # ---- Isolated Agent Sandbox Leases ----
 
@@ -1812,9 +2658,11 @@ class YabaiWM:
                             pass
 
         if not dry_run:
+            self.vdisplay_stop(lease_id)
             def _pop(all_leases: dict[str, dict[str, Any]]) -> None:
                 all_leases.pop(lease_id, None)
             self.store.mutate_leases(_pop)
+            self._audit({"event": "lease.release", "lease_id": lease_id})
             notify_sketchybar_sandbox()
 
         return {
@@ -2683,19 +3531,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("target", help="window ID or app/title regex")
 
     # capture (#1)
-    p_cap = sub.add_parser("capture", help="capture a specific window offscreen by CGWindowID (no focus steal)")
+    p_cap = sub.add_parser("capture", help="capture a specific window offscreen by CGWindowID (SCK or legacy)")
     p_cap.add_argument("target", help="window ID or app/title regex")
-    p_cap.add_argument("--out", help="destination PNG path (default: ~/.local/state/yabai-agent/captures/)")
+    p_cap.add_argument("--out", help="destination PNG path")
+    p_cap.add_argument("--backend", default="auto", choices=["auto", "sck", "legacy"])
     p_cap.add_argument("--max-width", type=int, help="optional max dimension via sips -Z")
     p_cap.add_argument("--diff-against", help="previous PNG to compute pixel delta against")
+    p_cap.add_argument("--roi", help="optional ROI for diffing (norm:x,y,w,h or px:x,y,w,h)")
     p_cap.add_argument("--min-delta-pct", type=float, default=0.5)
 
-    # assert-changed (#6)
-    p_ac = sub.add_parser("assert-changed", help="verify visual pixel delta or new modal dialog after a UI action")
+    # som (Track 1: Hybrid Grounding)
+    p_som = sub.add_parser("som", help="capture window and render Vision OCR + AX Set-of-Mark grounding overlay")
+    p_som.add_argument("target", help="window ID or app/title regex")
+    p_som.add_argument("--out", help="annotated PNG output path")
+    p_som.add_argument("--ocr", default="fast", choices=["fast", "accurate"])
+    p_som.add_argument("--backend", default="auto", choices=["auto", "sck", "legacy"])
+    p_som.add_argument("--prime-ax", action="store_true", help="scoped Electron/Chromium AX priming")
+    p_som.add_argument("--max-width", type=int)
+
+    # toolkit (Track 2: Toolkit classification)
+    p_tk = sub.add_parser("toolkit", help="classify target window UI toolkit and supported input delivery tiers")
+    p_tk.add_argument("target", help="window ID or app/title regex")
+
+    # input (Track 2: Tiered Background Input)
+    p_in = sub.add_parser("input", help="policy-gated 4-tier input delivery (ax, window, focusAssisted, global)")
+    p_in.add_argument("target", help="window ID or unambiguous app/title regex")
+    p_in.add_argument("--op", required=True, choices=["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "key"])
+    p_in.add_argument("--tier", default="auto", choices=["auto", "ax", "window", "focusAssisted", "global"])
+    p_in.add_argument("--role")
+    p_in.add_argument("--title")
+    p_in.add_argument("--identifier")
+    p_in.add_argument("--value")
+    p_in.add_argument("--index", type=int, default=0)
+    p_in.add_argument("--snapshot", help="SoM snapshot ID for --mark")
+    p_in.add_argument("--mark", type=int, help="SoM element ID from `yaya som`")
+    p_in.add_argument("--x", type=float)
+    p_in.add_argument("--y", type=float)
+    p_in.add_argument("--keycode", type=int)
+    p_in.add_argument("--flags", help="comma-separated modifiers: cmd,shift,option,ctrl")
+    p_in.add_argument("--prime-ax", action="store_true")
+    p_in.add_argument("--foreground", action="store_true", help="required for --tier global (must also be enabled in policy.json)")
+    p_in.add_argument("--confirm-destructive", action="store_true")
+
+    # assert-changed (#6 + Track 4 Tri-Signal Verification)
+    p_ac = sub.add_parser("assert-changed", help="verify ROI/full pixel delta, semantic AX diff, or new modal dialog")
     p_ac.add_argument("target", help="window ID or app/title regex")
     p_ac.add_argument("--before", required=True, help="PNG captured before the action")
     p_ac.add_argument("--wait-ms", type=int, default=300, help="delay before capturing after-frame")
     p_ac.add_argument("--min-delta-pct", type=float, default=0.5)
+    p_ac.add_argument("--roi", help="target region of interest (norm:x,y,w,h or px:x,y,w,h)")
+    p_ac.add_argument("--expect", choices=["dialog", "roi", "ax"], help="specific postcondition required for verified=true")
     p_ac.add_argument("--out", help="optional destination path for after-frame")
 
     # wait-for (#2)
@@ -2706,15 +3591,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--window", type=int, help="specific window ID")
     p_wf.add_argument("--timeout-sec", type=float, default=15.0)
 
-    # ax-tree & ax-action (#3)
-    p_axt = sub.add_parser("ax-tree", help="dump semantic Accessibility tree for a window via yabai-ax")
+    # ax-tree & ax-action (#3 + Track 1 priming)
+    p_axt = sub.add_parser("ax-tree", help="dump semantic Accessibility tree for a window via yaya-ax")
     p_axt.add_argument("target", help="window ID or app/title regex")
     p_axt.add_argument("--interactive-only", action="store_true")
+    p_axt.add_argument("--prime-ax", action="store_true", help="scoped Electron/Chromium AX priming")
+    p_axt.add_argument("--strict", action="store_true")
     p_axt.add_argument("--max-depth", type=int, default=6)
     p_axt.add_argument("--max-nodes", type=int, default=120)
     p_axt.add_argument("--query", help="case-insensitive regex to filter returned AX nodes")
 
-    p_axa = sub.add_parser("ax-action", help="perform semantic Accessibility action (AXPress, focus, set-value)")
+    p_axa = sub.add_parser("ax-action", help="perform policy-gated semantic Accessibility action")
     p_axa.add_argument("target", help="window ID or app/title regex")
     p_axa.add_argument("--role", help="AX role (e.g. AXButton, AXTextField)")
     p_axa.add_argument("--title", help="case-insensitive regex matching title/description/value")
@@ -2722,6 +3609,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_axa.add_argument("--action", default="AXPress", help="AXPress, AXConfirm, focus, or set-value")
     p_axa.add_argument("--value", help="string value for set-value")
     p_axa.add_argument("--index", type=int, default=0, help="which match to act on")
+    p_axa.add_argument("--prime-ax", action="store_true")
+    p_axa.add_argument("--confirm-destructive", action="store_true")
+
+    # macro (Track 5: Deterministic UI Macros)
+    p_mac = sub.add_parser("macro", help="record, list, and replay SHA-256 verified deterministic UI macros")
+    mac_sub = p_mac.add_subparsers(dest="mac_cmd", required=True)
+    p_mrec = mac_sub.add_parser("record", help="start or stop recording verified yaya actions on a target window")
+    p_mrec.add_argument("name")
+    p_mrec.add_argument("--target", help="window ID or regex (required to start)")
+    p_mrec.add_argument("--stop", action="store_true", help="finalize and save macro with SHA-256")
+    mac_sub.add_parser("list", help="list saved macros and their SHA-256 digests")
+    p_mrep = mac_sub.add_parser("replay", help="deterministically replay a reviewed macro (zero VLM tokens)")
+    p_mrep.add_argument("name")
+    p_mrep.add_argument("--target", required=True)
+    p_mrep.add_argument("--review-sha256", help="SHA-256 of the reviewed macro JSON")
+    p_mrep.add_argument("--dry-run", action="store_true")
 
     # sandbox
     p_sb = sub.add_parser("sandbox", help="manage isolated agent Space leases")
@@ -2760,6 +3663,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_reap = sb_sub.add_parser("reap-all", help="release all active leases, close their windows, and destroy created spaces")
     p_reap.add_argument("--dry-run", action="store_true")
+
+    p_vds = sb_sub.add_parser("vdisplay-start", help="(experimental) start a private CGVirtualDisplay holder for a lease")
+    p_vds.add_argument("--lease", required=True)
+    p_vds.add_argument("--width", type=int, default=1280)
+    p_vds.add_argument("--height", type=int, default=720)
+    p_vdst = sb_sub.add_parser("vdisplay-status", help="check virtual display ABI probe and active holders")
+    p_vdst.add_argument("--lease")
+    p_vdsp = sb_sub.add_parser("vdisplay-stop", help="stop a lease's virtual display holder")
+    p_vdsp.add_argument("--lease", required=True)
 
     # arrange
     p_arr = sub.add_parser("arrange", help="apply a declarative multi-window layout preset")
@@ -2811,9 +3723,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_snr.add_argument("name")
     p_snr.add_argument("--dry-run", action="store_true")
 
-    # init-config
+    # init-config & init-policy
     p_ic = sub.add_parser("init-config", help="create default ~/.config/yaya/config.json")
     p_ic.add_argument("--force", action="store_true", help="overwrite existing config file")
+    p_ip = sub.add_parser("init-policy", help="create default ~/.config/yaya/policy.json safety guard")
+    p_ip.add_argument("--force", action="store_true", help="overwrite existing policy file")
 
     # config (yabai config get/set/tune/export)
     p_cfg = sub.add_parser("config", help="inspect, mutate, tune, or export live yabai configuration")
@@ -2922,6 +3836,42 @@ def main(argv: list[str] | None = None) -> int:
                 max_width=args.max_width,
                 diff_against=args.diff_against,
                 min_delta_pct=args.min_delta_pct,
+                backend=args.backend,
+                roi=args.roi,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "som":
+            res = wm.som(
+                target=args.target,
+                out_path=args.out,
+                ocr=args.ocr,
+                prime_ax=args.prime_ax,
+                backend=args.backend,
+                max_width=args.max_width,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "toolkit":
+            res = wm.toolkit_info(args.target)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "input":
+            res = wm.input_action(
+                target=args.target,
+                op=args.op,
+                tier=args.tier,
+                role=args.role,
+                title_regex=args.title,
+                identifier=args.identifier,
+                value=args.value,
+                index=args.index,
+                snapshot=args.snapshot,
+                mark=args.mark,
+                x=args.x,
+                y=args.y,
+                keycode=args.keycode,
+                flags=args.flags,
+                foreground=args.foreground,
+                confirm_destructive=args.confirm_destructive,
+                prime_ax=args.prime_ax,
             )
             print(json.dumps(res, indent=2))
         elif args.cmd == "assert-changed":
@@ -2931,6 +3881,8 @@ def main(argv: list[str] | None = None) -> int:
                 wait_ms=args.wait_ms,
                 min_delta_pct=args.min_delta_pct,
                 out_path=args.out,
+                roi=args.roi,
+                expect=args.expect,
             )
             print(json.dumps(res, indent=2))
         elif args.cmd == "wait-for":
@@ -2950,6 +3902,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_nodes=args.max_nodes,
                 query=args.query,
                 compact=args.compact,
+                prime_ax=args.prime_ax,
+                strict=args.strict,
             )
             if args.compact:
                 print(json.dumps(res, separators=(",", ":")))
@@ -2964,7 +3918,22 @@ def main(argv: list[str] | None = None) -> int:
                 action=args.action,
                 value=args.value,
                 index=args.index,
+                prime_ax=args.prime_ax,
+                confirm_destructive=args.confirm_destructive,
             )
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "macro":
+            if args.mac_cmd == "record":
+                res = wm.macro_record(args.name, target=args.target, stop=args.stop)
+            elif args.mac_cmd == "list":
+                res = wm.macro_list()
+            elif args.mac_cmd == "replay":
+                res = wm.macro_replay(
+                    args.name,
+                    target=args.target,
+                    review_sha256=args.review_sha256,
+                    dry_run=args.dry_run,
+                )
             print(json.dumps(res, indent=2))
         elif args.cmd == "sandbox":
             if args.sb_cmd == "acquire":
@@ -3005,6 +3974,12 @@ def main(argv: list[str] | None = None) -> int:
                 res = wm.sandbox_gc(dry_run=args.dry_run)
             elif args.sb_cmd == "reap-all":
                 res = wm.sandbox_reap_all(dry_run=args.dry_run)
+            elif args.sb_cmd == "vdisplay-start":
+                res = wm.vdisplay_start(args.lease, width=args.width, height=args.height)
+            elif args.sb_cmd == "vdisplay-status":
+                res = wm.vdisplay_status(lease_id=args.lease)
+            elif args.sb_cmd == "vdisplay-stop":
+                res = wm.vdisplay_stop(args.lease)
             print(json.dumps(res, indent=2))
         elif args.cmd == "arrange":
             wids = [int(x.strip()) for x in args.windows.split(",") if x.strip()] if args.windows else None
@@ -3057,6 +4032,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         elif args.cmd == "init-config":
             res = wm.init_user_config(force=args.force)
+            print(json.dumps(res, indent=2))
+        elif args.cmd == "init-policy":
+            res = wm.init_policy(force=args.force)
             print(json.dumps(res, indent=2))
         elif args.cmd == "config":
             if args.cfg_cmd == "get":

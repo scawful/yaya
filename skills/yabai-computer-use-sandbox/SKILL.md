@@ -12,11 +12,13 @@ description: Use for isolated macOS GUI testing and background computer-use auto
    Active leases automatically light up Barista's `agent_sandbox` pill (Peek / Reap) and flash a click-through HUD banner.
 3. **Launch with pre-launch exact-app rule** (`open -g -a`, background, no focus steal):
    `yaya sandbox launch --lease "$LEASE" --app "<ExactAppName>" --grid 10:10:1:1:8:8`
-4. **Drive cheaply in the background**:
-   - Observe: `yaya_observe(mode="capture", target=<wid>, max_width=1280)` or `yaya_observe(mode="ax_tree", target=<wid>, query=...)`.
-   - Act: `yaya_act(action="ax_action", ...)` first; fall back to `cursor-computer-use` (`{"scope":"app","pid":...}`). Never call `computer_start_control` unless asked.
+4. **Drive cheaply & safely in the background**:
+   - Observe & Ground: `yaya_observe(mode="toolkit", target=<wid>)`, `yaya_observe(mode="capture", target=<wid>, backend="auto")`, `yaya_observe(mode="ax_tree", target=<wid>, prime_ax=True, query=...)`, or `yaya_observe(mode="som", target=<wid>, ocr="fast")` (Vision OCR + AX Set-of-Mark).
+   - Act (policy-gated & audited): `yaya_act(action="input", target=<wid>, op="press|click|key", ...)` (supports `--snapshot`/`--mark` from `som` and `ax`/`window`/`focusAssisted` tiers); fall back to `cursor-computer-use` (`{"scope":"app","pid":...}`). Never call `computer_start_control` unless asked.
    - Wait without polling: `yaya_act(action="wait_for", event="dialog|title-change|window-created", app_regex=...)`.
-   - Catch stuck clicks immediately: `yaya_act(action="assert_changed", target=<wid>, before_path=...)`.
+   - Tri-signal verification: `yaya_act(action="assert_changed", target=<wid>, before_path=..., roi="norm:x,y,w,h")`.
+   - Zero-VLM repeat runs: `yaya macro record|list|replay` (requires human-reviewed `--review-sha256`).
+   - Safety: `~/.config/yaya/policy.json` (`yaya init-policy`) blocks sensitive apps & gates destructive titles; every action logs to `~/.local/state/yaya/audit.jsonl`.
 5. **Always clean up (zero-spill)**:
    `yaya sandbox release "$LEASE" --close-windows --destroy-space` (or `yaya sandbox gc`). Never destroys a Space while windows remain on it.
 

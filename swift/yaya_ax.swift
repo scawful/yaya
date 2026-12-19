@@ -1,11 +1,24 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreText
+import Darwin
 import Foundation
 import ImageIO
+import ObjectiveC
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+import Vision
 
-@_silgen_name("_AXUIElementGetWindow")
-func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+func dynamicSymbol<T>(_ name: String, _ kind: T.Type) -> T? {
+  guard let address = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+  return unsafeBitCast(address, to: kind)
+}
+
+func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError {
+  typealias GetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+  return dynamicSymbol("_AXUIElementGetWindow", GetWindowFn.self)?(element, windowID) ?? .notImplemented
+}
 
 struct JSONOut {
   static func printJSON(_ obj: Any) {
@@ -75,7 +88,12 @@ func axWindowID(_ el: AXUIElement) -> CGWindowID? {
   return nil
 }
 
-func resolveRootElement(pid: pid_t, windowID: CGWindowID?) -> (AXUIElement, CGRect, CGWindowID?) {
+func axWritable(_ el: AXUIElement, _ attr: String) -> Bool {
+  var settable = DarwinBoolean(false)
+  return AXUIElementIsAttributeSettable(el, attr as CFString, &settable) == .success && settable.boolValue
+}
+
+func resolveRootElement(pid: pid_t, windowID: CGWindowID?, strict: Bool = false) -> (AXUIElement, CGRect, CGWindowID?)? {
   let app = AXUIElementCreateApplication(pid)
   var winsRef: CFTypeRef?
   if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &winsRef) == .success,
@@ -85,6 +103,9 @@ func resolveRootElement(pid: pid_t, windowID: CGWindowID?) -> (AXUIElement, CGRe
         if axWindowID(w) == targetWID {
           return (w, axFrame(w) ?? .zero, targetWID)
         }
+      }
+      if strict {
+        return nil
       }
     }
     var focusedRef: CFTypeRef?
@@ -96,7 +117,54 @@ func resolveRootElement(pid: pid_t, windowID: CGWindowID?) -> (AXUIElement, CGRe
     let first = wins[0]
     return (first, axFrame(first) ?? .zero, axWindowID(first))
   }
+  if strict && windowID != nil {
+    return nil
+  }
   return (app, .zero, nil)
+}
+
+func withAXPrime<T>(pid: pid_t, enabled: Bool, log: inout [String: Int32], _ body: () throws -> T) rethrows -> T {
+  guard enabled && AXIsProcessTrusted() else {
+    return try body()
+  }
+  AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
+  let app = AXUIElementCreateApplication(pid)
+  var changed: [String] = []
+  defer {
+    for key in changed.reversed() where axBool(app, key) == true {
+      log["restore:" + key] = AXUIElementSetAttributeValue(app, key as CFString, kCFBooleanFalse).rawValue
+    }
+  }
+  for key in ["AXManualAccessibility", "AXEnhancedUserInterface"]
+    where axBool(app, key) == false && axWritable(app, key) {
+    let st = AXUIElementSetAttributeValue(app, key as CFString, kCFBooleanTrue)
+    log[key] = st.rawValue
+    if st == .success {
+      changed.append(key)
+    }
+  }
+  _ = axString(app, kAXRoleAttribute)
+  return try body()
+}
+
+func writePNG(_ image: CGImage, to path: String) throws {
+  guard let dest = CGImageDestinationCreateWithURL(
+    URL(fileURLWithPath: path) as CFURL,
+    UTType.png.identifier as CFString,
+    1,
+    nil
+  ) else {
+    throw CocoaError(.fileWriteUnknown)
+  }
+  CGImageDestinationAddImage(dest, image, nil)
+  guard CGImageDestinationFinalize(dest) else {
+    throw CocoaError(.fileWriteUnknown)
+  }
+}
+
+func loadCGImage(path: String) -> CGImage? {
+  guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+  return CGImageSourceCreateImageAtIndex(src, 0, nil)
 }
 
 let interactiveRoles: Set<String> = [
@@ -123,12 +191,12 @@ func describeElement(_ el: AXUIElement, winOrigin: CGPoint) -> [String: Any] {
   if !actions.isEmpty { info["actions"] = actions }
   if let rect = axFrame(el) {
     info["frame"] = [
-      "x": round(rect.origin.x),
-      "y": round(rect.origin.y),
-      "w": round(rect.size.width),
-      "h": round(rect.size.height),
-      "rel_x": round(rect.origin.x - winOrigin.x),
-      "rel_y": round(rect.origin.y - winOrigin.y),
+      "x": Double(rect.origin.x),
+      "y": Double(rect.origin.y),
+      "w": Double(rect.size.width),
+      "h": Double(rect.size.height),
+      "rel_x": Double(rect.origin.x - winOrigin.x),
+      "rel_y": Double(rect.origin.y - winOrigin.y),
     ]
   }
   return info
@@ -140,12 +208,13 @@ func collectNodes(
   maxDepth: Int,
   maxNodes: Int,
   interactiveOnly: Bool
-) -> [[String: Any]] {
+) -> (nodes: [[String: Any]], truncated: Bool, visited: Int) {
   var results: [[String: Any]] = []
   var queue: [(AXUIElement, Int, String)] = [(root, 0, "0")]
   var visited = 0
+  let visitCap = maxNodes * 6
 
-  while !queue.isEmpty && results.count < maxNodes && visited < maxNodes * 6 {
+  while !queue.isEmpty && results.count < maxNodes && visited < visitCap {
     let (el, depth, path) = queue.removeFirst()
     visited += 1
     let role = axString(el, kAXRoleAttribute) ?? ""
@@ -159,6 +228,7 @@ func collectNodes(
       var desc = describeElement(el, winOrigin: winOrigin)
       desc["depth"] = depth
       desc["path"] = path
+      desc["interactive"] = isInteractive
       results.append(desc)
     }
 
@@ -169,7 +239,7 @@ func collectNodes(
       }
     }
   }
-  return results
+  return (results, !queue.isEmpty, visited)
 }
 
 func findElements(
@@ -216,10 +286,18 @@ func findElements(
   return matches
 }
 
-func loadRGBA64(path: String) -> ([UInt8], Int, Int)? {
-  let url = URL(fileURLWithPath: path)
-  guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-        let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+func sampleRGBA64(image: CGImage, cropRect: CGRect?) -> [UInt8]? {
+  let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+  let targetImg: CGImage
+  if let rect = cropRect {
+    let integral = rect.integral
+    guard !integral.isEmpty, bounds.contains(integral), let cropped = image.cropping(to: integral) else {
+      return nil
+    }
+    targetImg = cropped
+  } else {
+    targetImg = image
+  }
   let w = 64
   let h = 64
   var buf = [UInt8](repeating: 0, count: w * h * 4)
@@ -234,22 +312,15 @@ func loadRGBA64(path: String) -> ([UInt8], Int, Int)? {
     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
   ) else { return nil }
   ctx.interpolationQuality = .low
-  ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-  return (buf, img.width, img.height)
+  ctx.draw(targetImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+  return buf
 }
 
-func runDiffImages(beforePath: String, afterPath: String, minDeltaPct: Double) {
-  guard let (b1, w1, h1) = loadRGBA64(path: beforePath) else {
-    JSONOut.fail("failed to load before image: \(beforePath)")
-  }
-  guard let (b2, w2, h2) = loadRGBA64(path: afterPath) else {
-    JSONOut.fail("failed to load after image: \(afterPath)")
-  }
+func computeRGBDelta(_ b1: [UInt8], _ b2: [UInt8]) -> (deltaPct: Double, meanDiff: Double, maxDiff: Int) {
   let pixels = 64 * 64
   var changedPixels = 0
   var totalDiff = 0.0
   var maxDiff = 0
-
   for i in 0..<pixels {
     let off = i * 4
     let dr = abs(Int(b1[off]) - Int(b2[off]))
@@ -262,16 +333,707 @@ func runDiffImages(beforePath: String, afterPath: String, minDeltaPct: Double) {
   }
   let deltaPct = (Double(changedPixels) / Double(pixels)) * 100.0
   let meanDiff = totalDiff / Double(pixels)
-  let sizeChanged = (w1 != w2 || h1 != h2)
-  JSONOut.printJSON([
-    "changed": sizeChanged || deltaPct >= minDeltaPct,
-    "delta_pct": round(deltaPct * 100.0) / 100.0,
-    "mean_abs_diff": round(meanDiff * 100.0) / 100.0,
-    "max_channel_diff": maxDiff,
-    "size_before": ["w": w1, "h": h1],
-    "size_after": ["w": w2, "h": h2],
+  return (round(deltaPct * 100.0) / 100.0, round(meanDiff * 100.0) / 100.0, maxDiff)
+}
+
+func parseROI(_ raw: String) -> (rect: CGRect, normalized: Bool)? {
+  var body = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  var explicitNorm: Bool? = nil
+  if body.hasPrefix("norm:") {
+    explicitNorm = true
+    body = String(body.dropFirst(5))
+  } else if body.hasPrefix("px:") {
+    explicitNorm = false
+    body = String(body.dropFirst(3))
+  }
+  let parts = body.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+  guard parts.count == 4, parts.allSatisfy({ $0.isFinite }), parts[2] > 0, parts[3] > 0 else {
+    return nil
+  }
+  let norm: Bool
+  if let en = explicitNorm {
+    norm = en
+  } else {
+    norm = parts.allSatisfy { $0 >= 0.0 && $0 <= 1.0 }
+  }
+  if norm && (parts[0] < 0 || parts[1] < 0 || parts[0] + parts[2] > 1.0001 || parts[1] + parts[3] > 1.0001) {
+    return nil
+  }
+  return (CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3]), norm)
+}
+
+func runDiffImages(beforePath: String, afterPath: String, minDeltaPct: Double, roiRaw: String?) {
+  guard let img1 = loadCGImage(path: beforePath) else {
+    JSONOut.fail("failed to load before image: \(beforePath)")
+  }
+  guard let img2 = loadCGImage(path: afterPath) else {
+    JSONOut.fail("failed to load after image: \(afterPath)")
+  }
+  guard let full1 = sampleRGBA64(image: img1, cropRect: nil),
+        let full2 = sampleRGBA64(image: img2, cropRect: nil) else {
+    JSONOut.fail("failed to downsample images")
+  }
+  let full = computeRGBDelta(full1, full2)
+  let sizeChanged = (img1.width != img2.width || img1.height != img2.height)
+  let fullChanged = sizeChanged || full.deltaPct >= minDeltaPct
+
+  var out: [String: Any] = [
+    "changed": fullChanged,
+    "full_changed": fullChanged,
+    "delta_pct": full.deltaPct,
+    "mean_abs_diff": full.meanDiff,
+    "max_channel_diff": full.maxDiff,
+    "size_before": ["w": img1.width, "h": img1.height],
+    "size_after": ["w": img2.width, "h": img2.height],
     "size_changed": sizeChanged,
+    "decision_basis": "full",
+  ]
+
+  if let roiStr = roiRaw, !roiStr.isEmpty {
+    guard let parsed = parseROI(roiStr) else {
+      JSONOut.fail("invalid --roi specification: \(roiStr)")
+    }
+    func toPx(_ r: CGRect, _ img: CGImage) -> CGRect {
+      if parsed.normalized {
+        return CGRect(
+          x: r.origin.x * CGFloat(img.width),
+          y: r.origin.y * CGFloat(img.height),
+          width: r.size.width * CGFloat(img.width),
+          height: r.size.height * CGFloat(img.height)
+        )
+      }
+      return r
+    }
+    let crop1 = toPx(parsed.rect, img1)
+    let crop2 = toPx(parsed.rect, img2)
+    guard let r1 = sampleRGBA64(image: img1, cropRect: crop1),
+          let r2 = sampleRGBA64(image: img2, cropRect: crop2) else {
+      JSONOut.fail("roi out of image bounds: \(roiStr)")
+    }
+    let roi = computeRGBDelta(r1, r2)
+    let roiChanged = sizeChanged || roi.deltaPct >= minDeltaPct
+    out["roi"] = roiStr
+    out["roi_delta_pct"] = roi.deltaPct
+    out["roi_mean_abs_diff"] = roi.meanDiff
+    out["roi_max_channel_diff"] = roi.maxDiff
+    out["roi_changed"] = roiChanged
+    out["changed"] = roiChanged
+    out["decision_basis"] = "roi"
+  }
+  JSONOut.printJSON(out)
+}
+
+// ---- Track 1: Hybrid Grounding (Vision OCR + AX Set-of-Mark) ----
+
+struct SoMMark {
+  let src: String
+  let role: String
+  let text: String
+  let box: CGRect
+}
+
+func collectAXMarks(root: AXUIElement, frame: CGRect) -> [SoMMark] {
+  let collected = collectNodes(root: root, winOrigin: frame.origin, maxDepth: 10, maxNodes: 400, interactiveOnly: true)
+  let winBounds = CGRect(origin: .zero, size: frame.size)
+  var marks: [SoMMark] = []
+  for node in collected.nodes {
+    guard let role = node["role"] as? String,
+          (node["path"] as? String) != "0",
+          role != "AXToolbar",
+          (node["enabled"] as? Bool) != false,
+          let f = node["frame"] as? [String: Double],
+          let rx = f["rel_x"], let ry = f["rel_y"], let w = f["w"], let h = f["h"] else {
+      continue
+    }
+    let box = CGRect(x: rx, y: ry, width: w, height: h).intersection(winBounds)
+    guard !box.isEmpty, box.width >= 4, box.height >= 4 else { continue }
+    let label = (node["title"] as? String)
+      ?? (node["description"] as? String)
+      ?? (node["value"] as? String)
+      ?? (node["identifier"] as? String)
+      ?? ""
+    marks.append(SoMMark(src: "ax", role: role, text: label, box: box))
+  }
+  return marks
+}
+
+func runSoM(
+  pid: pid_t,
+  wid: CGWindowID?,
+  imagePath: String,
+  outPath: String,
+  widthPt: Double?,
+  heightPt: Double?,
+  accurate: Bool,
+  primeAX: Bool
+) {
+  guard let image = loadCGImage(path: imagePath) else {
+    JSONOut.fail("failed to load image for som: \(imagePath)")
+  }
+  var axMarks: [SoMMark] = []
+  var axAvailable = false
+  var primeLog: [String: Int32] = [:]
+  var logicalSize = CGSize(
+    width: widthPt ?? Double(image.width),
+    height: heightPt ?? Double(image.height)
+  )
+
+  if AXIsProcessTrusted() {
+    withAXPrime(pid: pid, enabled: primeAX, log: &primeLog) {
+      if let (root, frame, _) = resolveRootElement(pid: pid, windowID: wid, strict: wid != nil) {
+        if frame.width > 0 && frame.height > 0 {
+          logicalSize = frame.size
+          axMarks = collectAXMarks(root: root, frame: frame)
+          axAvailable = true
+        }
+      }
+    }
+  }
+
+  let bounds = CGRect(origin: .zero, size: logicalSize)
+  let pxW = CGFloat(image.width)
+  let pxH = CGFloat(image.height)
+  let sx = pxW / max(1.0, logicalSize.width)
+  let sy = pxH / max(1.0, logicalSize.height)
+
+  let request = VNRecognizeTextRequest()
+  request.recognitionLevel = accurate ? .accurate : .fast
+  request.usesLanguageCorrection = accurate
+
+  do {
+    try VNImageRequestHandler(cgImage: image, orientation: .up, options: [:]).perform([request])
+  } catch {
+    JSONOut.fail("Vision OCR failed: \(error.localizedDescription)")
+  }
+
+  var marks = axMarks
+  for obs in request.results ?? [] {
+    guard let top = obs.topCandidates(1).first, top.confidence >= 0.45 else { continue }
+    let n = obs.boundingBox
+    let rect = CGRect(
+      x: n.minX * logicalSize.width,
+      y: (1.0 - n.maxY) * logicalSize.height,
+      width: n.width * logicalSize.width,
+      height: n.height * logicalSize.height
+    ).intersection(bounds)
+    guard !rect.isEmpty, rect.width >= 3, rect.height >= 3 else { continue }
+    let area = rect.width * rect.height
+    let duplicate = marks.contains { m in
+      let hit = rect.intersection(m.box)
+      if hit.isEmpty { return false }
+      let common = hit.width * hit.height
+      let other = m.box.width * m.box.height
+      return (common / max(1.0, area + other - common)) >= 0.5
+        || ((common / max(1.0, area)) >= 0.85 && other <= 8.0 * area)
+    }
+    if !duplicate {
+      marks.append(SoMMark(src: "ocr", role: "text", text: top.string, box: rect))
+    }
+  }
+
+  marks.sort {
+    if abs($0.box.minY - $1.box.minY) > 4.0 { return $0.box.minY < $1.box.minY }
+    if abs($0.box.minX - $1.box.minX) > 1.0 { return $0.box.minX < $1.box.minX }
+    return $0.src < $1.src
+  }
+
+  guard let ctx = CGContext(
+    data: nil,
+    width: image.width,
+    height: image.height,
+    bitsPerComponent: 8,
+    bytesPerRow: 0,
+    space: CGColorSpaceCreateDeviceRGB(),
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+  ) else {
+    JSONOut.fail("failed to create SoM drawing context")
+  }
+  ctx.draw(image, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+
+  let font = CTFontCreateWithName("Menlo-Bold" as CFString, max(11.0, 12.0 * sy), nil)
+  let attrs: [NSAttributedString.Key: Any] = [
+    .font: font,
+    .foregroundColor: CGColor(gray: 1.0, alpha: 1.0),
+  ]
+
+  var elements: [[String: Any]] = []
+  for (idx, mark) in marks.enumerated() {
+    let id = idx + 1
+    let r = mark.box
+
+    // Subtle highlight box (CoreGraphics bottom-left coords)
+    let boxRectPx = CGRect(
+      x: r.minX * sx,
+      y: pxH - r.maxY * sy,
+      width: r.width * sx,
+      height: r.height * sy
+    )
+    let accent = mark.src == "ax"
+      ? CGColor(red: 0.98, green: 0.70, blue: 0.53, alpha: 0.9)
+      : CGColor(red: 0.54, green: 0.71, blue: 0.98, alpha: 0.85)
+    ctx.setStrokeColor(accent)
+    ctx.setLineWidth(max(1.5, 1.5 * sy))
+    ctx.stroke(boxRectPx)
+
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: "[\(id)]", attributes: attrs))
+    let tagW = ceil(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))) + 6.0
+    let tagH = ceil(CTFontGetAscent(font) + CTFontGetDescent(font)) + 4.0
+    let left = max(0, min(pxW - tagW, round(r.minX * sx)))
+    let bottom = max(0, min(pxH - tagH, round(pxH - r.minY * sy - tagH)))
+
+    ctx.setFillColor(CGColor(gray: 0.08, alpha: 0.92))
+    ctx.fill(CGRect(x: left, y: bottom, width: tagW, height: tagH))
+    ctx.textPosition = CGPoint(x: left + 3.0, y: bottom + 2.0 + ceil(CTFontGetDescent(font)))
+    CTLineDraw(line, ctx)
+
+    elements.append([
+      "id": id,
+      "src": mark.src,
+      "role": mark.role,
+      "text": mark.text,
+      "bbox": [round(r.minX * 10) / 10, round(r.minY * 10) / 10, round(r.width * 10) / 10, round(r.height * 10) / 10],
+      "center_rel": [round(r.midX * 10) / 10, round(r.midY * 10) / 10],
+    ])
+  }
+
+  guard let rendered = ctx.makeImage() else {
+    JSONOut.fail("failed to render annotated SoM image")
+  }
+  do {
+    try writePNG(rendered, to: outPath)
+  } catch {
+    JSONOut.fail("failed to write SoM PNG: \(error.localizedDescription)")
+  }
+
+  JSONOut.printJSON([
+    "path": outPath,
+    "pid": pid,
+    "window_id": wid as Any,
+    "ax_available": axAvailable,
+    "prime_requested": primeAX,
+    "prime_status": primeLog,
+    "ocr_level": accurate ? "accurate" : "fast",
+    "width_pt": round(logicalSize.width * 10) / 10,
+    "height_pt": round(logicalSize.height * 10) / 10,
+    "width_px": image.width,
+    "height_px": image.height,
+    "count": elements.count,
+    "elements": elements,
   ])
+}
+
+// ---- Track 2: Toolkit Detection & Tiered Background Input ----
+
+func classifyToolkit(pid: pid_t) -> [String: Any] {
+  guard let app = NSRunningApplication(processIdentifier: pid) else {
+    return [
+      "pid": pid,
+      "toolkit": "unknown",
+      "bundle_id": "",
+      "app_name": "",
+      "supported_tiers": ["ax"],
+      "window_location_symbol": dynamicSymbol("CGEventSetWindowLocation", UnsafeRawPointer.self) != nil,
+    ]
+  }
+  let bundleID = app.bundleIdentifier ?? ""
+  let appName = app.localizedName ?? ""
+  let execPath = app.executableURL?.path ?? ""
+  var frameworks: [String] = []
+  var principal = ""
+  var hasAsar = false
+
+  if let url = app.bundleURL, let bundle = Bundle(url: url) {
+    frameworks = (try? FileManager.default.contentsOfDirectory(
+      atPath: url.appendingPathComponent("Contents/Frameworks").path
+    )) ?? []
+    principal = (bundle.infoDictionary?["NSPrincipalClass"] as? String) ?? ""
+    hasAsar = FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Resources/app.asar").path)
+  }
+
+  let clue = (frameworks + [execPath, bundleID, principal]).joined(separator: " ").lowercased()
+  let toolkit: String
+  if hasAsar || clue.contains("electron framework") || clue.contains("electronapplication") {
+    toolkit = "electron"
+  } else if clue.contains("chromium framework") || clue.contains("chrome framework")
+    || bundleID.lowercased().hasPrefix("com.google.chrome")
+    || bundleID.lowercased().hasPrefix("org.chromium.")
+    || bundleID.lowercased().contains("brave")
+    || bundleID.lowercased().contains("arc") {
+    toolkit = "chromium"
+  } else if clue.contains("libsdl") || clue.contains("sdl2.framework") || clue.contains("sdl3.framework") || clue.contains("imgui") {
+    toolkit = "sdl_imgui"
+  } else if clue.contains("qtcore") || clue.contains("qtwidgets") || clue.contains("qtgui") {
+    toolkit = "qt"
+  } else if clue.contains("libjvm") || clue.contains("javaapplauncher") || execPath.lowercased().hasSuffix("/java") {
+    toolkit = "java"
+  } else if clue.contains("nsapplication") || clue.contains("swiftui") || bundleID.hasPrefix("com.apple.") {
+    toolkit = "native"
+  } else {
+    toolkit = "unknown"
+  }
+
+  let hasWinLoc = dynamicSymbol("CGEventSetWindowLocation", UnsafeRawPointer.self) != nil
+  let tiers: [String]
+  switch toolkit {
+  case "native":
+    tiers = hasWinLoc ? ["ax", "window", "focusAssisted"] : ["ax", "focusAssisted"]
+  case "electron", "chromium":
+    tiers = ["ax", "focusAssisted"]
+  case "qt", "java":
+    tiers = hasWinLoc ? ["ax", "focusAssisted", "window"] : ["ax", "focusAssisted"]
+  case "sdl_imgui":
+    tiers = hasWinLoc ? ["window", "focusAssisted"] : ["focusAssisted"]
+  default:
+    tiers = hasWinLoc ? ["ax", "window", "focusAssisted"] : ["ax", "focusAssisted"]
+  }
+
+  return [
+    "pid": pid,
+    "toolkit": toolkit,
+    "bundle_id": bundleID,
+    "app_name": appName,
+    "executable": execPath,
+    "supported_tiers": tiers,
+    "window_location_symbol": hasWinLoc,
+  ]
+}
+
+func parseEventFlags(_ raw: String?) -> CGEventFlags {
+  guard let raw = raw, !raw.isEmpty else { return [] }
+  var flags: CGEventFlags = []
+  for part in raw.lowercased().split(separator: ",") {
+    switch part.trimmingCharacters(in: .whitespaces) {
+    case "cmd", "command": flags.insert(.maskCommand)
+    case "shift": flags.insert(.maskShift)
+    case "opt", "option", "alt": flags.insert(.maskAlternate)
+    case "ctrl", "control": flags.insert(.maskControl)
+    default: break
+    }
+  }
+  return flags
+}
+
+func runInput(
+  pid: pid_t,
+  wid: CGWindowID,
+  op: String,
+  tierReq: String,
+  xOpt: Double?,
+  yOpt: Double?,
+  keycodeOpt: Int?,
+  flagsRaw: String?,
+  foreground: Bool,
+  winX: Double?,
+  winY: Double?,
+  winW: Double?,
+  winH: Double?
+) {
+  let info = classifyToolkit(pid: pid)
+  let toolkit = (info["toolkit"] as? String) ?? "unknown"
+  typealias SetWinLoc = @convention(c) (CGEvent, CGPoint) -> Void
+  let setWinLoc = dynamicSymbol("CGEventSetWindowLocation", SetWinLoc.self)
+
+  // Determine effective tier (capability-based, never silently escalates to global!)
+  let tier: String
+  if tierReq == "auto" {
+    if toolkit == "electron" || toolkit == "chromium" {
+      tier = "focusAssisted"
+    } else if setWinLoc != nil || op == "key" {
+      tier = "window"
+    } else {
+      tier = "focusAssisted"
+    }
+  } else {
+    tier = tierReq
+  }
+
+  if tier == "global" && !foreground {
+    JSONOut.printJSON([
+      "ok": false,
+      "attempted": false,
+      "toolkit": toolkit,
+      "delivery_method": NSNull(),
+      "dispatch_status": "rejected",
+      "verified": false,
+      "reason": "foreground_flag_required_for_global_tier",
+    ])
+    return
+  }
+
+  guard CGPreflightPostEventAccess() else {
+    JSONOut.printJSON([
+      "ok": false,
+      "attempted": false,
+      "toolkit": toolkit,
+      "delivery_method": NSNull(),
+      "dispatch_status": "rejected",
+      "verified": false,
+      "reason": "post_event_permission_denied",
+    ])
+    return
+  }
+
+  if tier == "focusAssisted" {
+    // Conservative verification: require target window to already be the app's focused window without stealing focus
+    if AXIsProcessTrusted() {
+      let app = AXUIElementCreateApplication(pid)
+      var fwRef: CFTypeRef?
+      if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &fwRef) == .success,
+         let fw = fwRef {
+        let focusedWID = axWindowID(fw as! AXUIElement)
+        if focusedWID != nil && focusedWID != wid {
+          JSONOut.printJSON([
+            "ok": false,
+            "attempted": false,
+            "toolkit": toolkit,
+            "delivery_method": NSNull(),
+            "dispatch_status": "unsupported",
+            "verified": false,
+            "reason": "requires_foreground",
+            "suggestion": "Target window is not the app's focused window; use an AX operation or explicit --foreground.",
+          ])
+          return
+        }
+      }
+    }
+    if (toolkit == "electron" || toolkit == "chromium") && op != "key" {
+      JSONOut.printJSON([
+        "ok": false,
+        "attempted": false,
+        "toolkit": toolkit,
+        "delivery_method": NSNull(),
+        "dispatch_status": "unsupported",
+        "verified": false,
+        "reason": "requires_foreground",
+        "suggestion": "Chromium/Electron drop non-key background clicks; use AX actions or explicit --foreground.",
+      ])
+      return
+    }
+  }
+
+  guard let field51 = CGEventField(rawValue: 51) else {
+    JSONOut.fail("CGEventField(51) unavailable")
+  }
+  let flags = parseEventFlags(flagsRaw)
+  let useGlobal = (tier == "global" && foreground)
+  var events: [CGEvent] = []
+
+  if op == "key" {
+    guard let kc = keycodeOpt, kc >= 0, kc <= 255 else {
+      JSONOut.fail("valid --keycode (0..255) required for op=key")
+    }
+    for down in [true, false] {
+      guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kc), keyDown: down) else {
+        JSONOut.fail("failed to create keyboard CGEvent")
+      }
+      if !useGlobal {
+        ev.setIntegerValueField(field51, value: Int64(wid))
+      }
+      ev.flags = flags
+      events.append(ev)
+    }
+  } else if op == "click" || op == "doubleClick" {
+    guard let lx = xOpt, let ly = yOpt, lx.isFinite, ly.isFinite else {
+      JSONOut.fail("finite --x and --y required for op=\(op)")
+    }
+    if let ww = winW, let wh = winH, (lx < 0 || ly < 0 || lx > ww || ly > wh) {
+      JSONOut.printJSON([
+        "ok": false,
+        "attempted": false,
+        "toolkit": toolkit,
+        "delivery_method": NSNull(),
+        "dispatch_status": "rejected",
+        "verified": false,
+        "reason": "coordinates_outside_window_bounds",
+      ])
+      return
+    }
+    if !useGlobal && setWinLoc == nil {
+      JSONOut.printJSON([
+        "ok": false,
+        "attempted": false,
+        "toolkit": toolkit,
+        "delivery_method": NSNull(),
+        "dispatch_status": "unsupported",
+        "verified": false,
+        "reason": "window_location_unavailable",
+      ])
+      return
+    }
+    let screenPt = CGPoint(x: (winX ?? 0.0) + lx, y: (winY ?? 0.0) + ly)
+    let localPt = CGPoint(x: lx, y: ly)
+    let clicks = (op == "doubleClick") ? 2 : 1
+    for clickState in 1...clicks {
+      for down in [true, false] {
+        guard let ev = CGEvent(
+          mouseEventSource: nil,
+          mouseType: down ? .leftMouseDown : .leftMouseUp,
+          mouseCursorPosition: screenPt,
+          mouseButton: .left
+        ) else {
+          JSONOut.fail("failed to create mouse CGEvent")
+        }
+        ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+        if !useGlobal {
+          setWinLoc?(ev, localPt)
+          ev.setIntegerValueField(field51, value: Int64(wid))
+        }
+        ev.flags = flags
+        events.append(ev)
+      }
+    }
+  } else {
+    JSONOut.fail("unsupported native input op: \(op)")
+  }
+
+  for (idx, ev) in events.enumerated() {
+    if idx == 2 { usleep(60_000) }
+    ev.timestamp = DispatchTime.now().uptimeNanoseconds
+    if useGlobal {
+      ev.post(tap: .cghidEventTap)
+    } else {
+      ev.postToPid(pid)
+    }
+  }
+
+  JSONOut.printJSON([
+    "ok": true,
+    "attempted": true,
+    "toolkit": toolkit,
+    "delivery_method": tier,
+    "dispatch_status": "posted",
+    "verified": false,
+    "window_id": wid,
+    "pid": pid,
+  ])
+}
+
+// ---- Track 3: ScreenCaptureKit Window Capture & Experimental CGVirtualDisplay ----
+
+@available(macOS 14.0, *)
+func runSCKCapture(pid: pid_t, wid: CGWindowID, outPath: String) async throws -> [String: Any] {
+  // Initialize CoreGraphics/WindowServer connection in CLI context before calling ScreenCaptureKit
+  _ = CGMainDisplayID()
+  _ = await MainActor.run { NSApplication.shared }
+  guard CGPreflightScreenCaptureAccess() else {
+    throw NSError(domain: "yaya.sck", code: 403, userInfo: [NSLocalizedDescriptionKey: "screen_recording_permission_denied"])
+  }
+  let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+  guard let win = content.windows.first(where: { $0.windowID == wid && $0.owningApplication?.processID == pid }) else {
+    throw CocoaError(.fileNoSuchFile)
+  }
+  let filter = SCContentFilter(desktopIndependentWindow: win)
+  let scale = CGFloat(filter.pointPixelScale)
+  let size = filter.contentRect.size
+  guard scale.isFinite, scale > 0, size.width > 0, size.height > 0,
+        size.width * scale <= 16384, size.height * scale <= 16384 else {
+    throw CocoaError(.fileReadCorruptFile)
+  }
+  let cfg = SCStreamConfiguration()
+  cfg.showsCursor = false
+  cfg.ignoreShadowsSingleWindow = true
+  cfg.ignoreGlobalClipSingleWindow = true
+  cfg.width = Int((size.width * scale).rounded())
+  cfg.height = Int((size.height * scale).rounded())
+
+  let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+  try writePNG(image, to: outPath)
+  return [
+    "ok": true,
+    "backend": "sck",
+    "path": outPath,
+    "width_px": image.width,
+    "height_px": image.height,
+    "width_pt": round(Double(size.width) * 10) / 10,
+    "height_pt": round(Double(size.height) * 10) / 10,
+    "scale": Double(scale),
+  ]
+}
+
+func probeVirtualDisplayABI() -> [String: Any] {
+  let names = [
+    "CGVirtualDisplayDescriptor",
+    "CGVirtualDisplaySettings",
+    "CGVirtualDisplayMode",
+    "CGVirtualDisplay",
+  ]
+  var classes: [String: Bool] = [:]
+  for n in names {
+    classes[n] = (NSClassFromString(n) != nil)
+  }
+  let allPresent = classes.values.allSatisfy { $0 }
+  return [
+    "available": allPresent,
+    "classes": classes,
+    "note": "Experimental: macOS closes gaps between displays on CGConfigureDisplayOrigin; verify topology after creation.",
+  ]
+}
+
+func createVirtualDisplay(serial: UInt32, width: UInt32, height: UInt32) throws -> (AnyObject, CGDirectDisplayID) {
+  typealias Ref = Unmanaged<AnyObject>
+  typealias MakeFn = @convention(c) (AnyClass, Selector) -> Ref?
+  typealias InitModeFn = @convention(c) (Ref, Selector, UInt32, UInt32, Double) -> Ref?
+  typealias InitDisplayFn = @convention(c) (Ref, Selector, AnyObject) -> Ref?
+  typealias ApplyFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+  typealias ReadIDFn = @convention(c) (AnyObject, Selector) -> UInt32
+
+  let fail = CocoaError(.featureUnsupported)
+  guard let descCls = NSClassFromString("CGVirtualDisplayDescriptor"),
+        let settingsCls = NSClassFromString("CGVirtualDisplaySettings"),
+        let modeCls = NSClassFromString("CGVirtualDisplayMode"),
+        let screenCls = NSClassFromString("CGVirtualDisplay") else { throw fail }
+
+  func getMethod<T>(_ cls: AnyClass, _ name: String, _ abi: String, _ type: T.Type) throws -> (T, Selector) {
+    let sel = NSSelectorFromString(name)
+    guard let m = class_getInstanceMethod(cls, sel),
+          let enc = method_getTypeEncoding(m),
+          String(cString: enc) == abi else { throw fail }
+    return (unsafeBitCast(method_getImplementation(m), to: type), sel)
+  }
+
+  func makeObj(_ cls: AnyClass, _ name: String) throws -> Ref {
+    guard let meta = object_getClass(cls) else { throw fail }
+    let (fn, sel) = try getMethod(meta, name, "@16@0:8", MakeFn.self)
+    guard let obj = fn(cls, sel) else { throw fail }
+    return obj
+  }
+
+  func setProp(_ obj: AnyObject, _ name: String, _ value: Any, _ abi: String) throws {
+    guard let cls = object_getClass(obj),
+          let target = obj as? NSObject,
+          let m = class_getInstanceMethod(cls, NSSelectorFromString("set" + name + ":")),
+          let enc = method_getTypeEncoding(m),
+          String(cString: enc) == abi else { throw fail }
+    let key = name.prefix(1).lowercased() + String(name.dropFirst())
+    target.setValue(value, forKey: key)
+  }
+
+  let descriptor = try makeObj(descCls, "new").takeRetainedValue()
+  try setProp(descriptor, "Name", "yaya-sandbox", "v24@0:8@16")
+  try setProp(descriptor, "Queue", DispatchQueue.main, "v24@0:8@16")
+  for (k, v) in [("VendorID", UInt32(0x7961)), ("ProductID", UInt32(1)), ("SerialNum", serial), ("MaxPixelsWide", width), ("MaxPixelsHigh", height)] {
+    try setProp(descriptor, k, v, "v20@0:8I16")
+  }
+  try setProp(descriptor, "SizeInMillimeters", NSValue(size: NSSize(width: 320, height: 180)), "v32@0:8{CGSize=dd}16")
+
+  let (initMode, modeSel) = try getMethod(modeCls, "initWithWidth:height:refreshRate:", "@32@0:8I16I20d24", InitModeFn.self)
+  guard let modeObj = initMode(try makeObj(modeCls, "alloc"), modeSel, width, height, 60.0)?.takeRetainedValue() else {
+    throw fail
+  }
+
+  let settings = try makeObj(settingsCls, "new").takeRetainedValue()
+  try setProp(settings, "HiDPI", UInt32(0), "v20@0:8I16")
+  try setProp(settings, "Modes", [modeObj], "v24@0:8@16")
+
+  let (initDisp, dispSel) = try getMethod(screenCls, "initWithDescriptor:", "@24@0:8@16", InitDisplayFn.self)
+  let (applyFn, applySel) = try getMethod(screenCls, "applySettings:", "B24@0:8@16", ApplyFn.self)
+  let (readID, idSel) = try getMethod(screenCls, "displayID", "I16@0:8", ReadIDFn.self)
+
+  guard let live = initDisp(try makeObj(screenCls, "alloc"), dispSel, descriptor)?.takeRetainedValue(),
+        applyFn(live, applySel, settings) else { throw fail }
+  let dispID = readID(live, idSel)
+  guard dispID != 0 else { throw fail }
+  return (live, dispID)
 }
 
 // ---- OS / Human Activity & Shell Overlay Probe (Launchpad, Mission Control, Spotlight, Lock) ----
@@ -502,12 +1264,18 @@ func argValue(_ args: [String], _ flag: String) -> String? {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else {
-  JSONOut.fail("usage: yaya-ax <tree|action|diff-images|os-state|hud> [options]")
+  JSONOut.fail("usage: yaya-ax <tree|action|som|toolkit|input|capture|diff-images|os-state|hud|vdisplay> [options]")
 }
 
 switch cmd {
 case "os-state":
   runOSState()
+
+case "toolkit":
+  guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr) else {
+    JSONOut.fail("missing --pid")
+  }
+  JSONOut.printJSON(classifyToolkit(pid: pid))
 
 case "hud":
   let mode = argValue(args, "--mode") ?? "banner"
@@ -525,15 +1293,45 @@ case "tree":
   let maxDepth = argValue(args, "--max-depth").flatMap { Int($0) } ?? 6
   let maxNodes = argValue(args, "--max-nodes").flatMap { Int($0) } ?? 300
   let interactiveOnly = args.contains("--interactive-only")
+  let primeAX = args.contains("--prime-ax")
+  let strict = args.contains("--strict")
   let trusted = AXIsProcessTrusted()
-  let (root, winRect, resolvedWID) = resolveRootElement(pid: pid, windowID: wid)
-  let nodes = collectNodes(
-    root: root,
-    winOrigin: winRect.origin,
-    maxDepth: maxDepth,
-    maxNodes: maxNodes,
-    interactiveOnly: interactiveOnly
-  )
+
+  var primeLog: [String: Int32] = [:]
+  var resolved: (AXUIElement, CGRect, CGWindowID?)? = nil
+  var collected: (nodes: [[String: Any]], truncated: Bool, visited: Int) = ([], false, 0)
+
+  withAXPrime(pid: pid, enabled: primeAX, log: &primeLog) {
+    if let res = resolveRootElement(pid: pid, windowID: wid, strict: strict) {
+      resolved = res
+      collected = collectNodes(
+        root: res.0,
+        winOrigin: res.1.origin,
+        maxDepth: maxDepth,
+        maxNodes: maxNodes,
+        interactiveOnly: interactiveOnly
+      )
+      // Async Chromium tree build retry if primed and initially sparse
+      if primeAX && collected.nodes.count <= 2 {
+        for waitUs in [UInt32(50_000), UInt32(100_000)] {
+          usleep(waitUs)
+          collected = collectNodes(
+            root: res.0,
+            winOrigin: res.1.origin,
+            maxDepth: maxDepth,
+            maxNodes: maxNodes,
+            interactiveOnly: interactiveOnly
+          )
+          if collected.nodes.count > 2 { break }
+        }
+      }
+    }
+  }
+
+  guard let (_, winRect, resolvedWID) = resolved else {
+    JSONOut.fail("window_not_found_strict: requested window_id \(wid ?? 0) for pid \(pid)")
+  }
+
   JSONOut.printJSON([
     "ax_trusted": trusted,
     "pid": pid,
@@ -544,9 +1342,13 @@ case "tree":
       "w": round(winRect.size.width),
       "h": round(winRect.size.height),
     ],
-    "node_count": nodes.count,
+    "prime_requested": primeAX,
+    "prime_status": primeLog,
+    "truncated": collected.truncated,
+    "visited_count": collected.visited,
+    "node_count": collected.nodes.count,
     "interactive_only": interactiveOnly,
-    "nodes": nodes,
+    "nodes": collected.nodes,
   ])
 
 case "action":
@@ -561,6 +1363,8 @@ case "action":
   let setValue = argValue(args, "--value")
   let matchIndex = argValue(args, "--index").flatMap { Int($0) } ?? 0
   let maxDepth = argValue(args, "--max-depth").flatMap { Int($0) } ?? 8
+  let primeAX = args.contains("--prime-ax")
+  let strict = args.contains("--strict")
 
   var regex: NSRegularExpression?
   if let pat = titlePattern, !pat.isEmpty {
@@ -571,42 +1375,165 @@ case "action":
     }
   }
 
-  let (root, winRect, resolvedWID) = resolveRootElement(pid: pid, windowID: wid)
-  let matches = findElements(
-    root: root,
-    roleFilter: roleFilter,
-    titleRegex: regex,
-    identifierFilter: identFilter,
-    maxDepth: maxDepth
-  )
-  guard matchIndex >= 0 && matchIndex < matches.count else {
-    JSONOut.fail("no matching AX element (found \(matches.count))")
+  var primeLog: [String: Int32] = [:]
+  var resultPayload: [String: Any]? = nil
+  var errMsg: String? = nil
+
+  withAXPrime(pid: pid, enabled: primeAX, log: &primeLog) {
+    guard let (root, winRect, resolvedWID) = resolveRootElement(pid: pid, windowID: wid, strict: strict) else {
+      errMsg = "window_not_found_strict: requested window_id \(wid ?? 0) for pid \(pid)"
+      return
+    }
+    let matches = findElements(
+      root: root,
+      roleFilter: roleFilter,
+      titleRegex: regex,
+      identifierFilter: identFilter,
+      maxDepth: maxDepth
+    )
+    guard matchIndex >= 0 && matchIndex < matches.count else {
+      errMsg = "no matching AX element (found \(matches.count))"
+      return
+    }
+    let target = matches[matchIndex]
+    let elemDesc = describeElement(target, winOrigin: winRect.origin)
+    if (elemDesc["subrole"] as? String) == "AXSecureTextField" {
+      errMsg = "policy_secure_field"
+      return
+    }
+    var status: AXError = .success
+    if actionName == "focus" {
+      status = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    } else if actionName == "set-value" || actionName == "setValue" {
+      guard let val = setValue else { errMsg = "--value required for set-value"; return }
+      status = AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, val as CFTypeRef)
+    } else if actionName == "replaceSelection" {
+      guard let val = setValue else { errMsg = "--value required for replaceSelection"; return }
+      status = AXUIElementSetAttributeValue(target, kAXSelectedTextAttribute as CFString, val as CFTypeRef)
+    } else {
+      let axAct = actionName == "press" ? "AXPress" : (actionName == "showMenu" ? "AXShowMenu" : actionName)
+      status = AXUIElementPerformAction(target, axAct as CFString)
+    }
+    resultPayload = [
+      "ok": status == .success,
+      "ax_error": status.rawValue,
+      "delivery_method": "ax",
+      "dispatch_status": status == .success ? "accepted" : "rejected",
+      "matched_count": matches.count,
+      "performed": actionName,
+      "window_id": resolvedWID as Any,
+      "element": elemDesc,
+    ]
   }
-  let target = matches[matchIndex]
-  var status: AXError = .success
-  if actionName == "focus" {
-    status = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-  } else if actionName == "set-value" {
-    guard let val = setValue else { JSONOut.fail("--value required for set-value") }
-    status = AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, val as CFTypeRef)
+  if let err = errMsg { JSONOut.fail(err) }
+  if var payload = resultPayload {
+    payload["prime_status"] = primeLog
+    JSONOut.printJSON(payload)
+  }
+
+case "som":
+  guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),
+        let imgPath = argValue(args, "--image"),
+        let outPath = argValue(args, "--out") else {
+    JSONOut.fail("usage: yaya-ax som --pid <pid> [--window-id <wid>] --image <in.png> --out <out.png> [--width-pt W --height-pt H] [--ocr fast|accurate] [--prime-ax]")
+  }
+  let wid = argValue(args, "--window-id").flatMap { UInt32($0) }
+  let wPt = argValue(args, "--width-pt").flatMap { Double($0) }
+  let hPt = argValue(args, "--height-pt").flatMap { Double($0) }
+  let accurate = (argValue(args, "--ocr") ?? "fast") == "accurate"
+  let primeAX = args.contains("--prime-ax")
+  runSoM(pid: pid, wid: wid, imagePath: imgPath, outPath: outPath, widthPt: wPt, heightPt: hPt, accurate: accurate, primeAX: primeAX)
+
+case "input":
+  guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),
+        let widStr = argValue(args, "--window-id"), let wid = UInt32(widStr),
+        let op = argValue(args, "--op") else {
+    JSONOut.fail("usage: yaya-ax input --pid <pid> --window-id <wid> --op <click|doubleClick|key> [--tier auto|window|focusAssisted|global] [--x X --y Y] [--keycode K] [--flags cmd,shift] [--foreground]")
+  }
+  let tier = argValue(args, "--tier") ?? "auto"
+  let xOpt = argValue(args, "--x").flatMap { Double($0) }
+  let yOpt = argValue(args, "--y").flatMap { Double($0) }
+  let kcOpt = argValue(args, "--keycode").flatMap { Int($0) }
+  let flagsRaw = argValue(args, "--flags")
+  let fg = args.contains("--foreground")
+  let winX = argValue(args, "--win-x").flatMap { Double($0) }
+  let winY = argValue(args, "--win-y").flatMap { Double($0) }
+  let winW = argValue(args, "--win-w").flatMap { Double($0) }
+  let winH = argValue(args, "--win-h").flatMap { Double($0) }
+  runInput(pid: pid, wid: wid, op: op, tierReq: tier, xOpt: xOpt, yOpt: yOpt, keycodeOpt: kcOpt, flagsRaw: flagsRaw, foreground: fg, winX: winX, winY: winY, winW: winW, winH: winH)
+
+case "capture":
+  guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),
+        let widStr = argValue(args, "--window-id"), let wid = UInt32(widStr),
+        let outPath = argValue(args, "--out") else {
+    JSONOut.fail("usage: yaya-ax capture --pid <pid> --window-id <wid> --out <out.png>")
+  }
+  if #available(macOS 14.0, *) {
+    do {
+      let res = try await runSCKCapture(pid: pid, wid: wid, outPath: outPath)
+      JSONOut.printJSON(res)
+    } catch {
+      let nsErr = error as NSError
+      JSONOut.printJSON([
+        "ok": false,
+        "backend": "sck",
+        "domain": nsErr.domain,
+        "code": nsErr.code,
+        "error": nsErr.localizedDescription,
+      ])
+      exit(70)
+    }
   } else {
-    status = AXUIElementPerformAction(target, actionName as CFString)
+    JSONOut.printJSON(["ok": false, "fallback": "legacy", "reason": "sck_unavailable"])
+    exit(69)
   }
-  JSONOut.printJSON([
-    "ok": status == .success,
-    "ax_error": status.rawValue,
-    "matched_count": matches.count,
-    "performed": actionName,
-    "window_id": resolvedWID as Any,
-    "element": describeElement(target, winOrigin: winRect.origin),
-  ])
 
 case "diff-images":
   guard args.count >= 3 else {
-    JSONOut.fail("usage: yabai-ax diff-images <before.png> <after.png> [--min-delta-pct 0.5]")
+    JSONOut.fail("usage: yaya-ax diff-images <before.png> <after.png> [--min-delta-pct 0.5] [--roi norm:x,y,w,h|px:x,y,w,h]")
   }
   let minDelta = argValue(args, "--min-delta-pct").flatMap { Double($0) } ?? 0.5
-  runDiffImages(beforePath: args[1], afterPath: args[2], minDeltaPct: minDelta)
+  let roiRaw = argValue(args, "--roi")
+  runDiffImages(beforePath: args[1], afterPath: args[2], minDeltaPct: minDelta, roiRaw: roiRaw)
+
+case "vdisplay":
+  if args.contains("--probe") {
+    JSONOut.printJSON(probeVirtualDisplayABI())
+  } else {
+    let serial = argValue(args, "--serial").flatMap { UInt32($0) } ?? 1001
+    let width = argValue(args, "--width").flatMap { UInt32($0) } ?? 1280
+    let height = argValue(args, "--height").flatMap { UInt32($0) } ?? 720
+    let readyFile = argValue(args, "--ready-file")
+    do {
+      let (holder, dispID) = try createVirtualDisplay(serial: serial, width: width, height: height)
+      let payload: [String: Any] = [
+        "ok": true,
+        "pid": getpid(),
+        "display_id": dispID,
+        "serial": serial,
+        "width": width,
+        "height": height,
+      ]
+      if let rf = readyFile, let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+        try? data.write(to: URL(fileURLWithPath: rf))
+      } else {
+        JSONOut.printJSON(payload)
+        fflush(stdout)
+      }
+      // Keep strong reference to `holder` alive until SIGTERM/SIGINT
+      withExtendedLifetime(holder) {
+        RunLoop.main.run()
+      }
+    } catch {
+      JSONOut.printJSON([
+        "ok": false,
+        "supported": false,
+        "reason": "vdisplay_creation_failed",
+        "error": error.localizedDescription,
+      ])
+      exit(71)
+    }
+  }
 
 default:
   JSONOut.fail("unknown command: \(cmd)")

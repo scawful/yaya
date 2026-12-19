@@ -17,11 +17,14 @@ from mcp_server import TOOLS, handle_request
 from yaya import (
     AGENT_RULE_PREFIX,
     AGENT_SIGNAL_PREFIX,
+    DEFAULT_POLICY,
     Rect,
     StateStore,
     YabaiError,
     YabaiWM,
+    authorize_action,
     compute_union_area,
+    diff_ax_trees,
     parse_external_bar,
 )
 
@@ -698,4 +701,184 @@ def test_mcp_extended_config_and_win_actions(tmp_path):
         "params": {"name": "yaya_act", "arguments": {"action": "space_switch", "target": "work"}},
     })
     assert json.loads(sw["result"]["content"][0]["text"])["switched_to"] == 1
+
+
+def test_mcp_schema_budget_and_missing_arg_is_tool_error(tmp_path):
+    assert len(TOOLS) == 4
+    payload = json.dumps(TOOLS, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert len(payload) < 5000, f"MCP schema exceeded 5 KB: {len(payload)} bytes"
+
+    wm, _ = make_wm(tmp_path)
+    missing = handle_request(wm, {
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {"name": "yaya_observe", "arguments": {"mode": "window"}},
+    })
+    # Missing required argument must return a tool error, NOT JSON-RPC -32601 method-not-found
+    assert "error" not in missing
+    assert missing["result"]["isError"] is True
+    assert "missing required argument: target" in missing["result"]["content"][0]["text"]
+
+
+def test_policy_guard_enforces_denylist_secure_field_global_and_destructive(tmp_path):
+    policy = dict(DEFAULT_POLICY)
+
+    # Denied bundle / app cannot be bypassed even with confirm_destructive=True
+    with pytest.raises(YabaiError, match="policy_denied_app"):
+        authorize_action(
+            policy,
+            {"bundle_id": "com.apple.systempreferences", "app_name": "System Settings"},
+            {"title": "OK"},
+            confirm_destructive=True,
+        )
+
+    # Secure text field blocked
+    with pytest.raises(YabaiError, match="policy_secure_field"):
+        authorize_action(
+            policy,
+            {"bundle_id": "com.example.App", "app_name": "App"},
+            {"subrole": "AXSecureTextField"},
+        )
+
+    # Global foreground input blocked unless policy explicitly opts in
+    with pytest.raises(YabaiError, match="policy_global_disabled"):
+        authorize_action(
+            policy,
+            {"bundle_id": "com.example.App", "app_name": "App"},
+            {"title": "Next"},
+            foreground=True,
+        )
+
+    # Destructive label requires explicit confirmation
+    with pytest.raises(YabaiError, match="confirmation_required"):
+        authorize_action(
+            policy,
+            {"bundle_id": "com.example.App", "app_name": "App"},
+            {"title": "Delete Account"},
+        )
+    authorize_action(
+        policy,
+        {"bundle_id": "com.example.App", "app_name": "App"},
+        {"title": "Delete Account"},
+        confirm_destructive=True,
+    )
+
+
+def test_diff_ax_trees_and_roi_unavailable_without_helper(tmp_path):
+    before = {
+        "pid": 500,
+        "window_id": 10,
+        "truncated": False,
+        "nodes": [
+            {"role": "AXButton", "identifier": "saveBtn", "title": "Save", "path": "0.1", "interactive": True},
+            {"role": "AXTextField", "identifier": "nameField", "value": "", "path": "0.2", "interactive": True},
+        ],
+    }
+    after = {
+        "pid": 500,
+        "window_id": 10,
+        "truncated": False,
+        "nodes": [
+            {"role": "AXTextField", "identifier": "nameField", "value": "hello", "path": "0.2", "interactive": True},
+            {"role": "AXSheet", "subrole": "AXSheet", "title": "Replace?", "path": "0.3", "interactive": False},
+        ],
+    }
+    diff = diff_ax_trees(before, after)
+    assert diff["changed"] is True
+    assert diff["counts"] == {"added": 1, "removed": 1, "changed": 1}
+    assert diff["new_dialogs"][0]["title"] == "Replace?"
+    assert diff["changed_nodes"][0]["fields"] == ["value"]
+
+    wm, _ = make_wm(tmp_path, ax_bin="")
+    b = tmp_path / "b.png"
+    a = tmp_path / "a.png"
+    b.write_bytes(b"123")
+    a.write_bytes(b"456")
+    with pytest.raises(YabaiError, match="roi_unavailable"):
+        wm.diff_images(b, a, roi="norm:0.1,0.1,0.2,0.2")
+
+
+def test_som_mark_resolution_and_stale_snapshot_rejection(tmp_path):
+    wm, runner = make_wm(tmp_path, ax_bin="/fake/yaya-ax")
+    raw_png = tmp_path / "raw.png"
+    raw_png.write_bytes(b"PNGDATA")
+
+    def fake_run(cmd, **kwargs):
+        sub = cmd[1] if cmd[0] == "/fake/yaya-ax" else ""
+        if sub == "toolkit":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "pid": 500, "toolkit": "native", "bundle_id": "com.example.Cursor", "app_name": "Cursor",
+                "supported_tiers": ["ax", "window"], "window_location_symbol": True,
+            }), stderr="")
+        if sub == "capture":
+            out_idx = cmd.index("--out") + 1
+            Path(cmd[out_idx]).write_bytes(b"PNGDATA")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "backend": "sck", "width_pt": 1000, "height_pt": 900}), stderr="")
+        if sub == "som":
+            out_idx = cmd.index("--out") + 1
+            Path(cmd[out_idx]).write_bytes(b"MARKED")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "path": cmd[out_idx], "ax_available": True, "width_pt": 1000, "height_pt": 900, "count": 1,
+                "elements": [{"id": 1, "src": "ocr", "role": "text", "text": "Run", "bbox": [100, 50, 80, 24], "center_rel": [140, 62]}],
+            }), stderr="")
+        if sub == "input":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "ok": True, "attempted": True, "toolkit": "native", "delivery_method": "window", "dispatch_status": "posted", "verified": False,
+            }), stderr="")
+        return mock.MagicMock(returncode=0, stdout="{}", stderr="")
+
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        manifest = wm.som("10", ocr="fast")
+        assert manifest["count"] == 1
+        snap = manifest["snapshot"]
+
+        # Clicking valid mark succeeds and writes audit.jsonl
+        res = wm.input_action("10", "click", snapshot=snap, mark=1, tier="window")
+        assert res["ok"] is True
+        assert wm.store.audit_path.exists()
+
+        # Moving window invalidates snapshot (prevents stale coordinate clicks)
+        runner.windows[0]["frame"]["x"] = 250.0
+        with pytest.raises(YabaiError, match="stale_som_snapshot"):
+            wm.input_action("10", "click", snapshot=snap, mark=1, tier="window")
+
+
+def test_macro_record_sha256_gate_and_replay_plus_vdisplay_policy(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yaya-ax")
+
+    # Virtual display must be blocked by default policy
+    with pytest.raises(YabaiError, match="policy_virtual_display_disabled"):
+        wm.vdisplay_start("lease-test")
+
+    def fake_run(cmd, **kwargs):
+        sub = cmd[1] if cmd[0] == "/fake/yaya-ax" else ""
+        if sub == "toolkit":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "pid": 500, "toolkit": "native", "bundle_id": "com.example.Editor", "app_name": "Cursor",
+                "supported_tiers": ["ax", "window"], "window_location_symbol": True,
+            }), stderr="")
+        if sub == "action":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "ok": True, "delivery_method": "ax", "dispatch_status": "accepted", "performed": "AXPress",
+            }), stderr="")
+        return mock.MagicMock(returncode=0, stdout="{}", stderr="")
+
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        wm.macro_record("save-flow", target="10")
+        wm.ax_action("10", role="AXButton", title_regex="Save", action="AXPress")
+        saved = wm.macro_record("save-flow", stop=True)
+        assert saved["steps"] == 1
+        digest = saved["sha256"]
+
+        # Replay without human-reviewed SHA-256 must fail
+        with pytest.raises(YabaiError, match="macro_review_required"):
+            wm.macro_replay("save-flow", target="10")
+
+        # Dry-run succeeds without hash; live replay succeeds with exact reviewed SHA-256
+        dry = wm.macro_replay("save-flow", target="10", dry_run=True)
+        assert dry["results"][0]["dry_run"] is True
+        live = wm.macro_replay("save-flow", target="10", review_sha256=digest)
+        assert live["results"][0]["ok"] is True
+
 
