@@ -264,7 +264,7 @@ def eval_live_receiver(tmp: Path) -> list[dict[str, Any]]:
                 "latency_ms": som_ms,
             })
 
-        # 4. Input delivery probe (fail-closed if PostEvent TCC unavailable)
+        # 4. Input delivery probe (click + drag fail-closed if PostEvent TCC unavailable)
         t0 = time.monotonic()
         in_proc = subprocess.run(
             [
@@ -307,6 +307,41 @@ def eval_live_receiver(tmp: Path) -> list[dict[str, Any]]:
                 "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             })
 
+        # 5. Drag op probe (bounds / fail-closed TCC)
+        t0 = time.monotonic()
+        drag_proc = subprocess.run(
+            [
+                str(AX_BIN), "input",
+                "--pid", str(pid),
+                "--window-id", str(wid),
+                "--op", "drag",
+                "--tier", "window",
+                "--x", "94",
+                "--y", "52",
+                "--to-x", "306",
+                "--to-y", "232",
+                "--steps", "4",
+                "--win-x", str(frame["x"]),
+                "--win-y", str(frame["y"]),
+                "--win-w", str(frame["w"]),
+                "--win-h", str(frame["h"]),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        drag_res = json.loads(drag_proc.stdout) if drag_proc.stdout.strip() else {}
+        drag_ok = bool(drag_res.get("ok")) or (
+            drag_res.get("dispatch_status") == "rejected"
+            and drag_res.get("reason") == "post_event_permission_denied"
+        )
+        results.append({
+            "name": "window_drag_probe",
+            "ok": drag_ok,
+            "mode": "dispatched" if drag_res.get("ok") else "fail_closed_no_tcc",
+            "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+        })
+
         return results
     finally:
         proc.terminate()
@@ -314,6 +349,21 @@ def eval_live_receiver(tmp: Path) -> list[dict[str, Any]]:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def eval_os_state_tcc() -> dict[str, Any]:
+    t0 = time.monotonic()
+    proc = subprocess.run([str(AX_BIN), "os-state"], text=True, capture_output=True, check=False)
+    st = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    has_keys = all(isinstance(st.get(k), bool) for k in ("ax_trusted", "screen_capture_trusted", "post_event_trusted"))
+    return {
+        "name": "os_state_tcc_preflight",
+        "ok": proc.returncode == 0 and has_keys,
+        "ax_trusted": st.get("ax_trusted"),
+        "screen_capture_trusted": st.get("screen_capture_trusted"),
+        "post_event_trusted": st.get("post_event_trusted"),
+        "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+    }
 
 
 def main() -> int:
@@ -325,6 +375,7 @@ def main() -> int:
         tmp = Path(td)
         checks = [
             eval_mcp_budget_and_roundtrip(),
+            eval_os_state_tcc(),
             eval_roi_pixel_isolation(tmp),
             *eval_live_receiver(tmp),
         ]

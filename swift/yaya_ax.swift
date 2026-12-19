@@ -800,6 +800,9 @@ func runInput(
   tierReq: String,
   xOpt: Double?,
   yOpt: Double?,
+  toXOpt: Double?,
+  toYOpt: Double?,
+  stepsOpt: Int?,
   keycodeOpt: Int?,
   keyNameOpt: String?,
   textOpt: String?,
@@ -1006,6 +1009,61 @@ func runInput(
         events.append(ev)
       }
     }
+  } else if op == "drag" {
+    guard let lx0 = xOpt, let ly0 = yOpt, let lx1 = toXOpt, let ly1 = toYOpt,
+          lx0.isFinite, ly0.isFinite, lx1.isFinite, ly1.isFinite else {
+      JSONOut.fail("finite --x, --y, --to-x, and --to-y required for op=drag")
+    }
+    if let ww = winW, let wh = winH,
+       (lx0 < 0 || ly0 < 0 || lx0 > ww || ly0 > wh || lx1 < 0 || ly1 < 0 || lx1 > ww || ly1 > wh) {
+      JSONOut.printJSON([
+        "ok": false,
+        "attempted": false,
+        "toolkit": toolkit,
+        "delivery_method": NSNull(),
+        "dispatch_status": "rejected",
+        "verified": false,
+        "reason": "coordinates_outside_window_bounds",
+      ])
+      return
+    }
+    if !useGlobal && setWinLoc == nil {
+      JSONOut.printJSON([
+        "ok": false,
+        "attempted": false,
+        "toolkit": toolkit,
+        "delivery_method": NSNull(),
+        "dispatch_status": "unsupported",
+        "verified": false,
+        "reason": "window_location_unavailable",
+      ])
+      return
+    }
+    let steps = max(2, min(40, stepsOpt ?? 8))
+    let wx = winX ?? 0.0
+    let wy = winY ?? 0.0
+    func makeDragEvent(_ mType: CGEventType, _ lx: Double, _ ly: Double) -> CGEvent {
+      guard let ev = CGEvent(
+        mouseEventSource: nil,
+        mouseType: mType,
+        mouseCursorPosition: CGPoint(x: wx + lx, y: wy + ly),
+        mouseButton: .left
+      ) else {
+        JSONOut.fail("failed to create drag CGEvent")
+      }
+      if !useGlobal {
+        setWinLoc?(ev, CGPoint(x: lx, y: ly))
+        ev.setIntegerValueField(field51, value: Int64(wid))
+      }
+      ev.flags = flags
+      return ev
+    }
+    events.append(makeDragEvent(.leftMouseDown, lx0, ly0))
+    for i in 1...steps {
+      let t = Double(i) / Double(steps)
+      events.append(makeDragEvent(.leftMouseDragged, lx0 + (lx1 - lx0) * t, ly0 + (ly1 - ly0) * t))
+    }
+    events.append(makeDragEvent(.leftMouseUp, lx1, ly1))
   } else {
     JSONOut.fail("unsupported native input op: \(op)")
   }
@@ -1013,6 +1071,7 @@ func runInput(
   for (idx, ev) in events.enumerated() {
     if op == "doubleClick" && idx == 2 { usleep(60_000) }
     if op == "type" && idx > 0 && idx % 2 == 0 { usleep(8_000) }
+    if op == "drag" && idx > 0 { usleep(8_000) }
     ev.timestamp = DispatchTime.now().uptimeNanoseconds
     if useGlobal {
       ev.post(tap: .cghidEventTap)
@@ -1229,6 +1288,8 @@ func runOSState() {
 
   JSONOut.printJSON([
     "ax_trusted": AXIsProcessTrusted(),
+    "screen_capture_trusted": CGPreflightScreenCaptureAccess(),
+    "post_event_trusted": CGPreflightPostEventAccess(),
     "screen_locked": screenLocked,
     "launchpad_active": launchpadActive,
     "mission_control_active": missionControlActive,
@@ -1575,11 +1636,14 @@ case "input":
   guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),
         let widStr = argValue(args, "--window-id"), let wid = UInt32(widStr),
         let op = argValue(args, "--op") else {
-    JSONOut.fail("usage: yaya-ax input --pid <pid> --window-id <wid> --op <click|doubleClick|rightClick|scroll|key|type> [--tier auto|window|focusAssisted|global] [--x X --y Y] [--dx DX --dy DY] [--keycode K|--key name] [--text str] [--flags cmd,shift] [--foreground]")
+    JSONOut.fail("usage: yaya-ax input --pid <pid> --window-id <wid> --op <click|doubleClick|rightClick|drag|scroll|key|type> [--tier auto|window|focusAssisted|global] [--x X --y Y] [--to-x X2 --to-y Y2 --steps N] [--dx DX --dy DY] [--keycode K|--key name] [--text str] [--flags cmd,shift] [--foreground]")
   }
   let tier = argValue(args, "--tier") ?? "auto"
   let xOpt = argValue(args, "--x").flatMap { Double($0) }
   let yOpt = argValue(args, "--y").flatMap { Double($0) }
+  let toXOpt = argValue(args, "--to-x").flatMap { Double($0) }
+  let toYOpt = argValue(args, "--to-y").flatMap { Double($0) }
+  let stepsOpt = argValue(args, "--steps").flatMap { Int($0) }
   let kcOpt = argValue(args, "--keycode").flatMap { Int($0) }
   let keyNameOpt = argValue(args, "--key")
   let textOpt = argValue(args, "--text")
@@ -1591,7 +1655,7 @@ case "input":
   let winY = argValue(args, "--win-y").flatMap { Double($0) }
   let winW = argValue(args, "--win-w").flatMap { Double($0) }
   let winH = argValue(args, "--win-h").flatMap { Double($0) }
-  runInput(pid: pid, wid: wid, op: op, tierReq: tier, xOpt: xOpt, yOpt: yOpt, keycodeOpt: kcOpt, keyNameOpt: keyNameOpt, textOpt: textOpt, dxOpt: dxOpt, dyOpt: dyOpt, flagsRaw: flagsRaw, foreground: fg, winX: winX, winY: winY, winW: winW, winH: winH)
+  runInput(pid: pid, wid: wid, op: op, tierReq: tier, xOpt: xOpt, yOpt: yOpt, toXOpt: toXOpt, toYOpt: toYOpt, stepsOpt: stepsOpt, keycodeOpt: kcOpt, keyNameOpt: keyNameOpt, textOpt: textOpt, dxOpt: dxOpt, dyOpt: dyOpt, flagsRaw: flagsRaw, foreground: fg, winX: winX, winY: winY, winW: winW, winH: winH)
 
 case "capture":
   guard let pidStr = argValue(args, "--pid"), let pid = pid_t(pidStr),

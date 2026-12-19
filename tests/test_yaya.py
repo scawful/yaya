@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -983,6 +984,85 @@ def test_mcp_schema_budget_and_audit_tail(tmp_path):
         "params": {"name": "yaya_observe", "arguments": {"mode": "audit_tail", "max_nodes": 5}},
     })
     assert json.loads(resp["result"]["content"][0]["text"]) == []
+
+
+def test_input_find_oneshot_ambiguity_and_drag(tmp_path):
+    wm, _ = make_wm(tmp_path, ax_bin="/fake/yaya-ax")
+    seen_cmds: list[list[str]] = []
+    som_mode = {"elems": [{"id": 1, "src": "ocr", "role": "text", "text": "Deploy", "bbox": [100, 40, 80, 24], "center_rel": [140, 52]}]}
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        sub = cmd[1] if cmd[0] == "/fake/yaya-ax" else ""
+        if sub == "toolkit":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "pid": 500, "toolkit": "native", "bundle_id": "com.example.Editor", "app_name": "Cursor",
+                "supported_tiers": ["ax", "window"], "window_location_symbol": True,
+            }), stderr="")
+        if sub == "capture":
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"PNG")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "backend": "sck", "width_pt": 1000, "height_pt": 900}), stderr="")
+        if sub == "som":
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"SOM")
+            return mock.MagicMock(returncode=0, stdout=json.dumps({
+                "path": cmd[cmd.index("--out") + 1], "count": len(som_mode["elems"]), "elements": som_mode["elems"],
+            }), stderr="")
+        if sub == "input":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "delivery_method": "window", "dispatch_status": "posted"}), stderr="")
+        return mock.MagicMock(returncode=0, stdout="{}", stderr="")
+
+    with mock.patch("yaya.subprocess.run", side_effect=fake_run):
+        # Single unambiguous match succeeds in one call
+        res = wm.input_action("10", "click", find="Deploy", tier="window")
+        assert res["ok"] is True
+        assert res["matched"]["text"] == "Deploy"
+        assert res["snapshot"]
+
+        # Ambiguous (>1) without --index fails closed
+        som_mode["elems"] = [
+            {"id": 1, "src": "ocr", "role": "text", "text": "Open", "bbox": [10, 10, 40, 20], "center_rel": [30, 20]},
+            {"id": 2, "src": "ocr", "role": "text", "text": "Open Recent", "bbox": [10, 40, 90, 20], "center_rel": [55, 50]},
+        ]
+        with pytest.raises(YabaiError, match="find_ambiguous"):
+            wm.input_action("10", "click", find="Open", tier="window")
+
+        # Explicit --index disambiguates cleanly
+        res2 = wm.input_action("10", "click", find="Open", index=1, tier="window")
+        assert res2["matched"]["id"] == 2
+
+        # Zero matches raises find_no_match
+        som_mode["elems"] = []
+        with pytest.raises(YabaiError, match="find_no_match"):
+            wm.input_action("10", "click", find="Missing", tier="window")
+
+        # Drag op forwards --to-x --to-y --steps
+        res_drag = wm.input_action("10", "drag", x=10, y=20, to_x=200, to_y=150, steps=6, tier="window")
+        assert res_drag["ok"] is True
+
+    drag_cmd = next(c for c in seen_cmds if len(c) > 1 and c[1] == "input" and "drag" in c)
+    assert "--to-x" in drag_cmd and "200" in drag_cmd and "--steps" in drag_cmd and "6" in drag_cmd
+
+
+def test_artifact_gc_and_doctor_telemetry(tmp_path):
+    wm, _ = make_wm(tmp_path)
+    wm.store.captures_dir.mkdir(parents=True, exist_ok=True)
+    wm.store.som_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for i in range(5):
+        p = wm.store.captures_dir / f"win-10-{i}.png"
+        p.write_bytes(b"X" * 1024)
+        # First 3 are old (>48h), newest 2 are recent
+        age = 48 * 3600 if i < 3 else 60
+        os.utime(p, (now - age, now - age))
+    # keep_latest=2 should prune the 3 old captures
+    pruned = wm.store.prune_artifacts(max_age_hours=24.0, keep_latest=2)
+    assert pruned["removed_captures"] == 3
+    assert len(list(wm.store.captures_dir.glob("*.png"))) == 2
+
+    doc = wm.doctor()
+    assert "permissions" in doc and "policy" in doc and "storage" in doc
+    assert doc["storage"]["captures_count"] == 2
+
 
 
 

@@ -594,6 +594,64 @@ class StateStore:
             raise YabaiError(f"SoM snapshot not found: {snapshot_id}")
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def storage_stats(self) -> dict[str, Any]:
+        """Summarize state disk footprint across captures, SoM manifests, and audit log."""
+        cap_files = list(self.captures_dir.glob("*.png")) if self.captures_dir.exists() else []
+        cap_bytes = sum(p.stat().st_size for p in cap_files if p.is_file())
+        som_files = list(self.som_dir.glob("*.json")) if self.som_dir.exists() else []
+        audit_lines = 0
+        if self.audit_path.exists():
+            audit_lines = sum(1 for ln in self.audit_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+        return {
+            "captures_count": len(cap_files),
+            "captures_mb": round(cap_bytes / (1024 * 1024), 2),
+            "som_manifests_count": len(som_files),
+            "audit_lines": audit_lines,
+        }
+
+    def prune_artifacts(
+        self,
+        *,
+        max_age_hours: float = 24.0,
+        keep_latest: int = 40,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Prune old capture PNGs and SoM manifests while retaining the newest `keep_latest` of each."""
+        cutoff = time.time() - max(0.0, max_age_hours) * 3600.0
+        removed_captures = 0
+        removed_som = 0
+        freed_bytes = 0
+        for kind, directory, pattern in (
+            ("captures", self.captures_dir, "*.png"),
+            ("som", self.som_dir, "*.json"),
+        ):
+            if not directory.exists():
+                continue
+            files = sorted(
+                (p for p in directory.glob(pattern) if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for idx, path in enumerate(files):
+                if idx < keep_latest:
+                    continue
+                st = path.stat()
+                if st.st_mtime >= cutoff:
+                    continue
+                freed_bytes += st.st_size
+                if not dry_run:
+                    path.unlink(missing_ok=True)
+                if kind == "captures":
+                    removed_captures += 1
+                else:
+                    removed_som += 1
+        return {
+            "dry_run": dry_run,
+            "removed_captures": removed_captures,
+            "removed_som": removed_som,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        }
+
     def macro_path(self, name: str) -> Path:
         return self.macros_dir / f"{_slugify(name)}.json"
 
@@ -2055,11 +2113,15 @@ class YabaiWM:
         title_regex: str | None = None,
         identifier: str | None = None,
         value: str | None = None,
-        index: int = 0,
+        index: int | None = None,
         snapshot: str | None = None,
         mark: int | None = None,
+        find: str | None = None,
         x: float | None = None,
         y: float | None = None,
+        to_x: float | None = None,
+        to_y: float | None = None,
+        steps: int | None = None,
         dx: int | None = None,
         dy: int | None = None,
         keycode: int | None = None,
@@ -2074,7 +2136,7 @@ class YabaiWM:
     ) -> dict[str, Any]:
         """Unified closed-loop 4-tier input router (`ax` -> `window` -> `focusAssisted` -> explicit `global`)."""
         ax_ops = {"press", "showMenu", "setValue", "replaceSelection", "focus", "AXPress", "AXShowMenu", "AXConfirm"}
-        native_ops = {"click", "doubleClick", "rightClick", "scroll", "key", "type"}
+        native_ops = {"click", "doubleClick", "rightClick", "drag", "scroll", "key", "type"}
         if op not in ax_ops and op not in native_ops:
             raise YabaiError(f"unsupported input op: {op}")
 
@@ -2109,7 +2171,7 @@ class YabaiWM:
                 identifier=identifier,
                 action=op,
                 value=value,
-                index=index,
+                index=0 if index is None else int(index),
                 prime_ax=prime_ax,
                 confirm_destructive=confirm_destructive,
                 strict=True,
@@ -2141,7 +2203,27 @@ class YabaiWM:
 
         resolved_elem: dict[str, Any] = {}
         eff_x, eff_y = x, y
-        if mark is not None:
+        found_snapshot: str | None = snapshot
+        if find:
+            som_res = self.som(str(wid), ocr="fast", prime_ax=prime_ax, query=find)
+            found_snapshot = som_res.get("snapshot")
+            matches = som_res.get("elements") or []
+            if not matches:
+                raise YabaiError(f"find_no_match: no SoM element matched /{find}/i in window {wid}")
+            if len(matches) > 1 and index is None:
+                cands = ", ".join(
+                    f"[{e.get('id')}] {e.get('text') or e.get('role')}@{e.get('center_rel')}"
+                    for e in matches[:6]
+                )
+                raise YabaiError(
+                    f"find_ambiguous: {len(matches)} elements matched /{find}/i ({cands}); refine regex or pass --index"
+                )
+            pick = 0 if index is None else int(index)
+            if pick < 0 or pick >= len(matches):
+                raise YabaiError(f"find_index_out_of_range: index {pick} for {len(matches)} matches")
+            resolved_elem = matches[pick]
+            eff_x, eff_y = float(resolved_elem["center_rel"][0]), float(resolved_elem["center_rel"][1])
+        elif mark is not None:
             if not snapshot:
                 raise YabaiError("snapshot ID required when using --mark")
             manifest = self.store.load_som_manifest(snapshot)
@@ -2184,6 +2266,10 @@ class YabaiWM:
         ]
         if eff_x is not None and eff_y is not None:
             cmd += ["--x", str(eff_x), "--y", str(eff_y)]
+        if to_x is not None and to_y is not None:
+            cmd += ["--to-x", str(to_x), "--to-y", str(to_y)]
+        if steps is not None:
+            cmd += ["--steps", str(int(steps))]
         if dx is not None:
             cmd += ["--dx", str(dx)]
         if dy is not None:
@@ -2206,6 +2292,10 @@ class YabaiWM:
             self._audit({"event": "input.result", "op_id": op_id, "wid": wid, "ok": False, "tier": tier})
             raise YabaiError(f"yaya-ax input failed: {proc.stdout.strip() or proc.stderr.strip()}")
         res = json.loads(proc.stdout)
+        if resolved_elem:
+            res["matched"] = resolved_elem
+            if found_snapshot:
+                res["snapshot"] = found_snapshot
 
         if verify and before_cap is not None and res.get("ok"):
             auto_roi = self._derive_auto_roi(frame, resolved_elem, eff_x, eff_y)
@@ -2818,6 +2908,7 @@ class YabaiWM:
                 removed.append(res)
         pruned_rules = self.prune_agent_rules(dry_run=dry_run)
         pruned_signals = self.prune_agent_signals(dry_run=dry_run)
+        pruned_artifacts = self.store.prune_artifacts(dry_run=dry_run)
         if not dry_run:
             self.store.clear_activity()
             notify_sketchybar_sandbox()
@@ -2826,6 +2917,7 @@ class YabaiWM:
             "removed_leases": removed,
             "pruned_rules": pruned_rules["removed"],
             "pruned_signals": pruned_signals["removed"],
+            "pruned_artifacts": pruned_artifacts,
         }
 
     def sandbox_reap_all(self, close_windows: bool = True, destroy_space: bool = True, dry_run: bool = False) -> dict[str, Any]:
@@ -3460,7 +3552,21 @@ class YabaiWM:
         agent_rules = self.list_rules(agent_only=True)
         leaked_signals = self.prune_agent_signals(dry_run=True)["removed"]
         leases = self.sandbox_list()
-        checks["os_state"] = self.os_state()
+        os_st = self.os_state()
+        pol = self.get_policy()
+        checks["os_state"] = os_st
+        checks["permissions"] = {
+            "accessibility": bool(os_st.get("ax_trusted", False)),
+            "screen_capture": bool(os_st.get("screen_capture_trusted", False)),
+            "post_event": bool(os_st.get("post_event_trusted", False)),
+        }
+        checks["policy"] = {
+            "path": str(DEFAULT_POLICY_FILE),
+            "exists": DEFAULT_POLICY_FILE.exists(),
+            "allow_global_input": bool(pol.get("allow_global_input", False)),
+            "allow_virtual_display": bool(pol.get("allow_virtual_display", False)),
+        }
+        checks["storage"] = self.store.storage_stats()
         checks["agent_rules_count"] = len(agent_rules)
         checks["leaked_signals_count"] = len(leaked_signals)
         checks["active_leases"] = len([l for l in leases if not l["stale"]])
@@ -3674,18 +3780,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument(
         "--op",
         required=True,
-        choices=["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "rightClick", "scroll", "key", "type"],
+        choices=["press", "showMenu", "setValue", "replaceSelection", "focus", "click", "doubleClick", "rightClick", "drag", "scroll", "key", "type"],
     )
     p_in.add_argument("--tier", default="auto", choices=["auto", "ax", "window", "focusAssisted", "global"])
     p_in.add_argument("--role")
     p_in.add_argument("--title")
     p_in.add_argument("--identifier")
     p_in.add_argument("--value", help="string value for setValue/replaceSelection or text for --op type")
-    p_in.add_argument("--index", type=int, default=0)
+    p_in.add_argument("--index", type=int, default=None, help="explicit match index for AX or --find disambiguation")
     p_in.add_argument("--snapshot", help="SoM snapshot ID for --mark")
     p_in.add_argument("--mark", type=int, help="SoM element ID from `yaya som`")
+    p_in.add_argument("--find", help="one-shot regex to ground via SoM and target in a single call")
     p_in.add_argument("--x", type=float)
     p_in.add_argument("--y", type=float)
+    p_in.add_argument("--to-x", type=float, help="drag destination X (window-relative logical pt)")
+    p_in.add_argument("--to-y", type=float, help="drag destination Y (window-relative logical pt)")
+    p_in.add_argument("--steps", type=int, help="interpolated drag steps (default 8)")
     p_in.add_argument("--dx", type=int, help="horizontal scroll wheel delta")
     p_in.add_argument("--dy", type=int, help="vertical scroll wheel delta")
     p_in.add_argument("--keycode", type=int)
@@ -3998,8 +4108,12 @@ def main(argv: list[str] | None = None) -> int:
                 index=args.index,
                 snapshot=args.snapshot,
                 mark=args.mark,
+                find=args.find,
                 x=args.x,
                 y=args.y,
+                to_x=args.to_x,
+                to_y=args.to_y,
+                steps=args.steps,
                 dx=args.dx,
                 dy=args.dy,
                 keycode=args.keycode,
