@@ -23,7 +23,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 AX_BIN = ROOT / "bin" / "yaya-ax"
 RECEIVER_SRC = ROOT / "evals" / "test_receiver.swift"
-RECEIVER_BIN = Path(tempfile.gettempdir()) / "yaya-eval-receiver"
+
 MCP_SCRIPT = ROOT / "mcp_server.py"
 
 
@@ -44,7 +44,8 @@ def _write_png(path: Path, width: int, height: int, rgba_fn) -> None:
     path.write_bytes(png)
 
 
-def _ensure_receiver() -> Path:
+def _ensure_receiver(tmp: Path) -> Path:
+    RECEIVER_BIN = tmp / "yaya-eval-receiver"
     if not RECEIVER_BIN.exists() or RECEIVER_BIN.stat().st_mtime < RECEIVER_SRC.stat().st_mtime:
         subprocess.run(
             ["swiftc", "-O", "-o", str(RECEIVER_BIN), str(RECEIVER_SRC), "-framework", "AppKit"],
@@ -136,13 +137,44 @@ def eval_roi_pixel_isolation(tmp: Path) -> dict[str, Any]:
     }
 
 
+def desktop_state():
+    state = json.loads(subprocess.check_output([str(AX_BIN), "os-state", "--check-focus"], timeout=3))
+    focused = state["focused_window_id"]
+    if not focused and ("--live" in sys.argv or state["post_event_trusted"]):
+        raise RuntimeError("cannot establish foreground window")
+    return state["frontmost_pid"], focused, state["cursor"]
+
+
+def received(op, events, wid):
+    if not events or any(e["window_number"] != wid for e in events):
+        return False
+    kinds = [e["kind"] for e in events]
+    def near(e, x, y):
+        return math.hypot(e["flipped_x"] - x, e["flipped_y"] - y) <= 2
+    if op in ("click", "doubleClick"):
+        count = 2 if op == "doubleClick" else 1
+        return (kinds == ["mouseDown", "mouseUp"] * count
+                and all(near(e, 94, 52) for e in events)
+                and events[-2]["click_count"] == count)
+    if op == "drag":
+        return (kinds == ["mouseDown"] + ["mouseDragged"] * 4 + ["mouseUp"]
+                and all(near(e, 94 + 53*i, 52 + 45*i) for i, e in enumerate(events[:-1]))
+                and near(events[-1], 306, 232))
+    if op == "type":
+        return all(k == "keyDown" for k in kinds) and "".join(e["chars"] for e in events) == "Yaya42"
+    if op == "key":
+        return kinds == ["keyDown"] and events[0]["key_code"] == 0 and events[0]["shift"]
+    return kinds == ["scrollWheel"] and events[0]["delta_y"] == -40
+
+
 def eval_live_receiver(tmp: Path) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    receiver_bin = _ensure_receiver()
+    receiver_bin = _ensure_receiver(tmp)
+    baseline = desktop_state()
     ready_file = tmp / "receiver_ready.json"
     events_file = tmp / "receiver_events.json"
     proc = subprocess.Popen(
-        [str(receiver_bin), "--ready", str(ready_file), "--out", str(events_file), "--duration", "10.0"],
+        [str(receiver_bin), "--ready", str(ready_file), "--out", str(events_file), "--duration", "30.0"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -264,84 +296,42 @@ def eval_live_receiver(tmp: Path) -> list[dict[str, Any]]:
                 "latency_ms": som_ms,
             })
 
-        # 4. Input delivery probe (click + drag fail-closed if PostEvent TCC unavailable)
-        t0 = time.monotonic()
-        in_proc = subprocess.run(
-            [
-                str(AX_BIN), "input",
-                "--pid", str(pid),
-                "--window-id", str(wid),
-                "--op", "click",
-                "--tier", "window",
-                "--x", "94",
-                "--y", "52",
-                "--win-x", str(frame["x"]),
-                "--win-y", str(frame["y"]),
-                "--win-w", str(frame["w"]),
-                "--win-h", str(frame["h"]),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        in_res = json.loads(in_proc.stdout) if in_proc.stdout.strip() else {}
-        if in_res.get("ok"):
-            results.append({
-                "name": "window_input_probe",
-                "ok": True,
-                "mode": "dispatched",
-                "delivery_method": in_res.get("delivery_method"),
-                "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-            })
-        else:
-            fail_closed = (
-                in_res.get("dispatch_status") == "rejected"
-                and in_res.get("reason") == "post_event_permission_denied"
-            )
-            results.append({
-                "name": "window_input_probe",
-                "ok": fail_closed,
-                "mode": "fail_closed_no_tcc" if fail_closed else "unexpected_error",
-                "dispatch_status": in_res.get("dispatch_status"),
-                "reason": in_res.get("reason"),
-                "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-            })
-
-        # 5. Drag op probe (bounds / fail-closed TCC)
-        t0 = time.monotonic()
-        drag_proc = subprocess.run(
-            [
-                str(AX_BIN), "input",
-                "--pid", str(pid),
-                "--window-id", str(wid),
-                "--op", "drag",
-                "--tier", "window",
-                "--x", "94",
-                "--y", "52",
-                "--to-x", "306",
-                "--to-y", "232",
-                "--steps", "4",
-                "--win-x", str(frame["x"]),
-                "--win-y", str(frame["y"]),
-                "--win-w", str(frame["w"]),
-                "--win-h", str(frame["h"]),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        drag_res = json.loads(drag_proc.stdout) if drag_proc.stdout.strip() else {}
-        drag_ok = bool(drag_res.get("ok")) or (
-            drag_res.get("dispatch_status") == "rejected"
-            and drag_res.get("reason") == "post_event_permission_denied"
-        )
-        results.append({
-            "name": "window_drag_probe",
-            "ok": drag_ok,
-            "mode": "dispatched" if drag_res.get("ok") else "fail_closed_no_tcc",
-            "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-        })
-
+        point = ["--x", "94", "--y", "52"]
+        common = [str(AX_BIN), "input", "--pid", str(pid), "--window-id", str(wid),
+                  "--tier", "window"]
+        for axis in "xywh":
+            common.extend(["--win-" + axis, str(frame[axis])])
+        authorized = eval_os_state_tcc()["post_event_trusted"]
+        for op, args, count in [
+            ("click", point, 2), ("doubleClick", point, 4),
+            ("drag", point + ["--to-x", "306", "--to-y", "232", "--steps", "4"], 6),
+            ("type", ["--text", "Yaya42"], 6),
+            ("key", ["--keycode", "0", "--flags", "shift"], 1),
+            ("scroll", point + ["--dy", "-40"], 1),
+        ]:
+            current = desktop_state()
+            if proc.poll() is not None or pid != proc.pid or current != baseline:
+                results.append({"name": "receiver_isolation", "ok": False, "exited": proc.poll(), "same_pid": pid == proc.pid, "changed": [k for k, a, b in zip(("app", "focus", "cursor"), baseline, current) if a != b]})
+                break
+            def recorded():
+                return json.loads(events_file.read_text())["events"] if events_file.exists() else []
+            time.sleep(0.15)
+            start = len(recorded())
+            response = json.loads(subprocess.check_output(common + ["--op", op] + args))
+            deadline = time.monotonic() + 0.6
+            while response.get("ok") and len(recorded()) < start + count and time.monotonic() < deadline:
+                time.sleep(0.02)
+            events = recorded()[start:]
+            delivered = bool(response.get("ok") and received(op, events, wid))
+            denied = (not authorized and not events and response.get("dispatch_status") == "rejected"
+                      and response.get("reason") == "post_event_permission_denied")
+            isolated = desktop_state() == baseline
+            results.append({"name": "receiver_" + op, "isolated": isolated,
+                            "dispatch": response.get("dispatch_status"), "received": delivered,
+                            "ok": isolated and (delivered or (denied and "--live" not in sys.argv)),
+                            "events": len(events) if delivered else events})
+            if not isolated:
+                break
         return results
     finally:
         proc.terminate()

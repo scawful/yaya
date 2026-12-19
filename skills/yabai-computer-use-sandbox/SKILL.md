@@ -15,12 +15,13 @@ description: Use for isolated macOS GUI testing and background computer-use auto
 4. **Drive cheaply & safely in the background**:
    - Observe & Ground: `yaya_observe(mode="toolkit", target=<wid>)`, `yaya_observe(mode="capture", target=<wid>, backend="auto")`, `yaya_observe(mode="ax_tree", target=<wid>, prime_ax=True, query=...)`, or `yaya_observe(mode="som", target=<wid>, ocr="fast")` (Vision OCR + AX Set-of-Mark).
    - Act (policy-gated & audited): `yaya_act(action="input", target=<wid>, op="press|click|key", ...)` (supports `--snapshot`/`--mark` from `som` and `ax`/`window`/`focusAssisted` tiers); fall back to `cursor-computer-use` (`{"scope":"app","pid":...}`). Never call `computer_start_control` unless asked.
+   - For pointer input use `find` with `op="click"`. For AX `press` use `role`, `title_regex` or `identifier`. Check the actual resulting UI and `verified`.
    - Wait without polling: `yaya_act(action="wait_for", event="dialog|title-change|window-created", app_regex=...)`.
    - Tri-signal verification: `yaya_act(action="assert_changed", target=<wid>, before_path=..., roi="norm:x,y,w,h")`.
    - Zero-VLM repeat runs: `yaya macro record|list|replay` (requires human-reviewed `--review-sha256`).
    - Safety: `~/.config/yaya/policy.json` (`yaya init-policy`) blocks sensitive apps & gates destructive titles; every action logs to `~/.local/state/yaya/audit.jsonl`.
 5. **Always clean up (zero-spill)**:
-   `yaya sandbox release "$LEASE" --close-windows --destroy-space` (or `yaya sandbox gc`). Never destroys a Space while windows remain on it.
+   `yaya sandbox release "$LEASE" --close-windows --destroy-space` (or `yaya sandbox gc`). Inspect `cleanup_pending` for preserved windows. On hosts with unreliable Dock scripting use `--no-create` when acquiring and omit `--destroy-space` when releasing.
 
 ## Reference
 - [references/sandbox-lifecycle.md](references/sandbox-lifecycle.md)

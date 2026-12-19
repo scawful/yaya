@@ -1066,3 +1066,86 @@ def test_artifact_gc_and_doctor_telemetry(tmp_path):
 
 
 
+
+
+def test_parallel_space_reservations(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setenv("YAYA_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YAYA_HUD", "0")
+    wm, runner = make_wm(tmp_path)
+    other, _ = make_wm(tmp_path, runner)
+    ready = threading.Barrier(2)
+
+    def acquire(pair):
+        agent, name = pair
+        ready.wait(timeout=3)
+        return agent.sandbox_acquire(name)["space_uuid"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = list(pool.map(acquire, [(wm, "one"), (other, "two")]))
+    assert len(set(result)) == 2
+    assert len(wm.store.read_leases()) == 2
+
+
+def test_reap_preserves_foreign_and_reused_window_ids(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAYA_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YAYA_HUD", "0")
+    wm, runner = make_wm(tmp_path)
+    lease = wm.sandbox_acquire("one")
+    lid = lease["lease_id"]
+    wm.store.mutate_leases(lambda rows: rows[lid].update(
+        owned_windows=[{"id": 999, "pid": 777, "app": "Cursor"}]))
+    runner.windows.extend(dict(runner.windows[0], id=i, space=3) for i in (999, 1000))
+    assert wm.sandbox_reap_all()["pending"][0]["cleanup_pending"]
+    assert not any("--close" in cmd for cmd in runner.commands)
+    assert lid in wm.store.read_leases()
+    runner.windows = [w for w in runner.windows if w["space"] != 3]
+    assert not wm.sandbox_release(lid, close_windows=True)["cleanup_pending"]
+    assert lid not in wm.store.read_leases()
+
+
+def test_ax_rejects_find_cli_and_mcp(tmp_path, capsys):
+    import yaya
+    wm, _ = make_wm(tmp_path)
+    with mock.patch.object(yaya, "YabaiWM", return_value=wm), mock.patch.object(wm, "ax_action") as act:
+        assert yaya.main(["input", "10", "--op", "press", "--find", "Save"]) != 0
+        captured = capsys.readouterr()
+        assert "AX operations require" in captured.out + captured.err
+        res = handle_request(wm, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "yaya_act", "arguments": {
+                "action": "input", "op": "press", "target": "10", "find": "Save"}},
+        })
+        assert res["result"]["isError"]
+        assert "AX operations require" in res["result"]["content"][0]["text"]
+        act.assert_not_called()
+
+
+def test_receiver_checks_actual_coordinates_and_window():
+    from evals.run_eval import received
+    events = [dict(window_number=11, kind=k, flipped_x=94, flipped_y=52, click_count=1)
+              for k in ("mouseDown", "mouseUp")]
+    assert received("click", events, 11)
+    assert not received("click", events, 12)
+    assert not received("click", [], 11)
+    events[1]["flipped_y"] = 268
+    assert not received("click", events, 11)
+
+
+def test_sticky_overlay_excludes_unknown_windows(tmp_path):
+    wm, runner = make_wm(tmp_path)
+    runner.windows[0]["is-sticky"] = True
+    assert not wm._space_occupied({"index": 3, "windows": [10]})
+    assert wm._space_occupied({"index": 3, "windows": [10, 999]})
+
+
+def test_failed_launch_cleans_one_shot_rule(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAYA_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YAYA_HUD", "0")
+    wm, runner = make_wm(tmp_path)
+    lease = wm.sandbox_acquire("failure")
+    before = list(runner.rules)
+    with mock.patch("yaya.subprocess.Popen", side_effect=FileNotFoundError):
+        with pytest.raises(FileNotFoundError):
+            wm.sandbox_launch(lease["lease_id"], "Missing", command=["missing"], one_shot=True)
+    assert runner.rules == before

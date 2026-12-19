@@ -14,13 +14,16 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest
-      - run: python3 -m py_compile yaya.py mcp_server.py tests/test_yaya.py
-      - run: bash -n scripts/build_ax.sh scripts/install.sh
-      - run: pytest -q tests/test_yaya.py
+      - run: make lint test
 
   build-swift-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: ./scripts/build_ax.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install pytest
+      - run: make lint test build
+      - run: swiftc -typecheck evals/test_receiver.swift
       - run: ./bin/yaya-ax os-state

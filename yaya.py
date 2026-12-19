@@ -18,6 +18,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 import fcntl
+from functools import wraps
 import hashlib
 import json
 import math
@@ -830,6 +831,17 @@ class StateStore:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+
+def serialized_lifecycle(method):
+    """Serialize selection, launch and cleanup across CLI and MCP processes."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        with (self.store.root / "sandbox.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class YabaiWM:
@@ -2163,6 +2175,8 @@ class YabaiWM:
                 except YabaiError:
                     before_ax = None
 
+        if op in ax_ops and (find is not None or mark is not None):
+            raise YabaiError("AX operations require --title, --role or --identifier instead of --find/--mark")
         if op in ax_ops:
             res = self.ax_action(
                 target=str(wid_pre),
@@ -2205,7 +2219,7 @@ class YabaiWM:
         eff_x, eff_y = x, y
         found_snapshot: str | None = snapshot
         if find:
-            som_res = self.som(str(wid), ocr="fast", prime_ax=prime_ax, query=find)
+            som_res = self.som(str(wid), ocr="accurate", prime_ax=prime_ax, query=find)
             found_snapshot = som_res.get("snapshot")
             matches = som_res.get("elements") or []
             if not matches:
@@ -2529,6 +2543,16 @@ class YabaiWM:
 
     # ---- Isolated Agent Sandbox Leases ----
 
+    def _space_occupied(self, space):
+        # Sticky overlays appear in every Space's window list. Only disregard
+        # known sticky IDs. Unknown IDs still block adoption or destruction.
+        windows = self.runner.query("query", "--windows")
+        sticky = {w["id"] for w in windows if w.get("is-sticky")}
+        return bool(set(space.get("windows", [])) - sticky) or any(
+            w["id"] not in sticky and w.get("space") == space["index"] for w in windows
+        )
+
+    @serialized_lifecycle
     def sandbox_acquire(
         self,
         owner: str,
@@ -2544,8 +2568,10 @@ class YabaiWM:
 
         self.wait_until_safe()
         scene = self.build_scene()
+        reserved = {r.get("space_uuid") for r in self.store.read_leases().values()}
         candidates = [
             s for s in scene["spaces"]
+            if s.get("uuid") and s["uuid"] not in reserved
             if s["eligible_for_sandbox"] and (display is None or s["display"] == display)
         ]
 
@@ -2570,7 +2596,9 @@ class YabaiWM:
                     "yabai -m space --create exited 0 but no new Space UUID appeared "
                     "(check yabai scripting addition with `sudo -n yabai --load-sa`)"
                 )
-            new_space = new_spaces[-1]
+            if len(new_spaces) != 1:
+                raise YabaiError("ambiguous new Space ownership")
+            new_space = new_spaces[0]
             chosen = {
                 "index": int(new_space["index"]),
                 "id": new_space.get("id"),
@@ -2582,7 +2610,12 @@ class YabaiWM:
         space_index = int(chosen["index"])
         space_uuid = chosen["uuid"]
 
-        self.runner.run("space", str(space_index), "--layout", layout)
+        live = self._resolve_lease_space({"space_uuid": space_uuid})
+        space_index = int(live["index"])
+        if live.get("is-visible") or self._space_occupied(live):
+            raise YabaiError("candidate Space is no longer hidden and empty")
+        if live.get("type") != layout:
+            self.runner.run("space", str(space_index), "--layout", layout)
         if label:
             self.runner.run("space", str(space_index), "--label", label)
 
@@ -2601,6 +2634,7 @@ class YabaiWM:
             "created_at": now,
             "expires_at": now + ttl_sec,
             "rules": [],
+            "owned_windows": [],
             "launched_apps": [],
             "launched_pids": [],
         }
@@ -2621,6 +2655,7 @@ class YabaiWM:
                 return s
         raise YabaiError(f"leased space UUID {suuid} no longer exists in yabai")
 
+    @serialized_lifecycle
     def sandbox_launch(
         self,
         lease_id: str,
@@ -2638,7 +2673,11 @@ class YabaiWM:
             raise YabaiError(f"unknown lease_id: {lease_id}")
         self.wait_until_safe()
         lease = leases[lease_id]
+        if lease.get("expires_at", float("inf")) <= time.time():
+            raise YabaiError("expired lease")
         space = self._resolve_lease_space(lease)
+        if space.get("is-visible"):
+            raise YabaiError("leased Space is visible")
         space_index = int(space["index"])
 
         self.store.set_activity(f"launching {app}", owner=lease.get("owner", ""), space=space_index, color="blue")
@@ -2662,41 +2701,41 @@ class YabaiWM:
             rule_args.append(f"grid={grid}")
         self.runner.run(*rule_args)
 
-        if not one_shot:
-            def _track_rule(all_leases: dict[str, dict[str, Any]]) -> None:
-                if lease_id in all_leases:
-                    rules = all_leases[lease_id].setdefault("rules", [])
-                    if rule_label not in rules:
-                        rules.append(rule_label)
-            self.store.mutate_leases(_track_rule)
-
-        before_windows = self.runner.query("query", "--windows") or []
-        before_ids = {w.get("id") for w in before_windows if w.get("app") == app}
-        app_had_user_windows = any(
-            w.get("app") == app and int(w.get("space", -1)) != space_index
-            for w in before_windows
-        )
-
-        if command:
-            subprocess.Popen(
-                command,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        else:
-            subprocess.Popen(
-                ["open", "-g", "-a", app],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-
-        deadline = time.time() + wait_sec
-        found_window: dict[str, Any] | None = None
-        title_pat = re.compile(title_regex) if title_regex else None
-
         try:
+            if not one_shot:
+                def _track_rule(all_leases: dict[str, dict[str, Any]]) -> None:
+                    if lease_id in all_leases:
+                        rules = all_leases[lease_id].setdefault("rules", [])
+                        if rule_label not in rules:
+                            rules.append(rule_label)
+                self.store.mutate_leases(_track_rule)
+
+            before_windows = self.runner.query("query", "--windows") or []
+            before_ids = {w.get("id") for w in before_windows if w.get("app") == app}
+            app_had_user_windows = any(
+                w.get("app") == app and int(w.get("space", -1)) != space_index
+                for w in before_windows
+            )
+
+            if command:
+                child = subprocess.Popen(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            else:
+                subprocess.Popen(
+                    ["open", "-g", "-a", app],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+            deadline = time.time() + wait_sec
+            found_window: dict[str, Any] | None = None
+            title_pat = re.compile(title_regex) if title_regex else None
+
             while time.time() <= deadline:
                 windows = self.runner.query("query", "--windows") or []
                 for w in windows:
@@ -2704,37 +2743,48 @@ class YabaiWM:
                         continue
                     if title_pat and not title_pat.search(w.get("title", "")):
                         continue
-                    if w.get("id") not in before_ids or int(w.get("space", -1)) == space_index:
-                        found_window = w
-                        break
+                    if command and w.get("pid") != child.pid:
+                        continue
+                    if w.get("id") in before_ids:
+                        continue
+                    if int(w.get("space", -1)) != space_index:
+                        # Rules can miss late window creation. Only move our
+                        # direct child, never a matching user application.
+                        if not command or child.poll() is not None or w.get("is-sticky"):
+                            continue
+                        current = self._resolve_lease_space(lease)
+                        if current["index"] != space_index or current.get("is-visible"):
+                            raise YabaiError("launch destination changed")
+                        self.runner.run("window", str(w["id"]), "--space", str(space_index))
+                        continue
+                    found_window = w
+                    break
                 if found_window is not None:
                     break
                 time.sleep(0.2)
         finally:
             self.store.clear_activity()
-
-        if one_shot:
-            self._remove_rule_if_exists(rule_label)
+            if one_shot:
+                self._remove_rule_if_exists(rule_label)
 
         if found_window is None:
             raise YabaiError(
                 f"launched '{app}' but no matching window appeared within {wait_sec}s"
             )
 
-        if int(found_window.get("space", -1)) != space_index:
-            self.runner.run("window", str(found_window["id"]), "--space", str(space_index))
-            refreshed = self.runner.query("query", "--windows", "--window", str(found_window["id"]))
-            if isinstance(refreshed, dict):
-                found_window = refreshed
-
-        # Track ownership so `sandbox release` knows whether it's safe to quit a stubborn app
-        # (only if the app had NO user windows on other Spaces prior to this launch).
+        # A pre-existing application can open unrelated windows during launch.
+        # Only claim a new process on the leased Space.
         launched_pid = found_window.get("pid")
         def _track_launch(all_leases: dict[str, dict[str, Any]]) -> None:
             rec = all_leases.get(lease_id)
             if not rec:
                 return
-            if not app_had_user_windows:
+            if launched_pid and (command or not app_had_user_windows) and not any(
+                w.get("pid") == launched_pid for w in before_windows
+            ):
+                rec.setdefault("owned_windows", []).append({
+                    "id": found_window["id"], "pid": launched_pid, "app": app,
+                })
                 apps_list = rec.setdefault("launched_apps", [])
                 if app not in apps_list:
                     apps_list.append(app)
@@ -2767,6 +2817,7 @@ class YabaiWM:
             },
         }
 
+    @serialized_lifecycle
     def sandbox_release(
         self,
         lease_id: str,
@@ -2785,82 +2836,59 @@ class YabaiWM:
             if not dry_run:
                 self._remove_rule_if_exists(label)
 
-        space = None
-        try:
-            space = self._resolve_lease_space(lease)
-        except YabaiError:
-            space = None
-
+        if not dry_run:
+            self.wait_until_safe()
+        spaces = self.runner.query("query", "--spaces")
+        space = next((s for s in spaces if s.get("uuid") == lease["space_uuid"]), None)
+        pending = False
         if space is not None:
-            if not dry_run:
-                self.wait_until_safe()
             sp_idx = int(space["index"])
-            all_wins = self.runner.query("query", "--windows") or []
-            sp_windows = [w for w in all_wins if int(w.get("space", -1)) == sp_idx]
+            def residents():
+                return [w for w in self.runner.query("query", "--windows")
+                        if w.get("space") == sp_idx and not w.get("is-sticky")]
+
+            def identity(w):
+                return (w["id"], w.get("pid"), w.get("app"))
+
+            owned = {identity(w) for w in lease.get("owned_windows", []) if w.get("pid")}
+            remaining = residents()
             if close_windows:
-                for w in sp_windows:
-                    wid = str(w["id"])
-                    actions.append(f"window {wid} --close")
+                for w in remaining:
+                    if identity(w) not in owned:
+                        actions.append(f"preserve unowned window {w['id']}")
+                        continue
+                    actions.append(f"window {w['id']} --close")
                     if not dry_run:
-                        try:
-                            self.runner.run("window", wid, "--close")
-                        except YabaiError:
-                            pass
-                if not dry_run and sp_windows:
-                    time.sleep(0.3)
-                    all_wins = self.runner.query("query", "--windows") or []
-                    sp_windows = [w for w in all_wins if int(w.get("space", -1)) == sp_idx]
+                        current = self._resolve_lease_space(lease)
+                        if current["index"] != sp_idx or current.get("is-visible"):
+                            raise YabaiError("leased Space moved or became visible during cleanup")
+                        if identity(w) in {identity(v) for v in residents()}:
+                            self.runner.run("window", str(w["id"]), "--close")
+                if dry_run:
+                    remaining = [w for w in remaining if identity(w) not in owned]
+                else:
+                    deadline = time.monotonic() + 1.5
+                    remaining = residents()
+                    while any(identity(w) in owned for w in remaining) and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                        remaining = residents()
+                pending = bool(remaining)
 
-                # Handle stubborn agent-spawned dialogs (e.g. TextEdit NSOpenPanel) ONLY if
-                # the app was launched exclusively by this lease and has no windows on other Spaces.
-                if sp_windows and not dry_run:
-                    owned_apps = set(lease.get("launched_apps", []))
-                    owned_pids = set(lease.get("launched_pids", []))
-                    other_space_apps = {
-                        w.get("app")
-                        for w in all_wins
-                        if int(w.get("space", -1)) != sp_idx
-                    }
-                    quit_targets = sorted({
-                        str(w.get("app"))
-                        for w in sp_windows
-                        if (w.get("app") in owned_apps or w.get("pid") in owned_pids)
-                        and w.get("app") not in other_space_apps
-                    })
-                    for app_name in quit_targets:
-                        actions.append(f"quit agent-owned app '{app_name}'")
-                        subprocess.run(
-                            ["osascript", "-e", f'tell application "{app_name}" to quit'],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=3.0,
-                            check=False,
-                        )
-                    if quit_targets:
-                        deadline = time.time() + 1.5
-                        while time.time() <= deadline:
-                            all_wins = self.runner.query("query", "--windows") or []
-                            sp_windows = [w for w in all_wins if int(w.get("space", -1)) == sp_idx]
-                            if not sp_windows:
-                                break
-                            time.sleep(0.15)
-
-            # HARD INVARIANT: Never destroy a Space while any window still resides on it,
-            # preventing macOS from spilling orphan windows onto the user's active Space.
             if destroy_space and lease.get("created_space"):
-                if sp_windows and not (dry_run and close_windows):
-                    actions.append(
-                        f"skip space --destroy {sp_idx} ({len(sp_windows)} window(s) still present; refusing to spill onto user space)"
-                    )
+                current = self._resolve_lease_space(lease)
+                if remaining or current.get("is-visible") or current["index"] != sp_idx:
+                    pending = True
+                    actions.append(f"skip space --destroy {sp_idx} (refusing to spill onto user space)")
                 else:
                     actions.append(f"space {sp_idx} --destroy")
                     if not dry_run:
-                        try:
-                            self.runner.run("space", str(sp_idx), "--destroy")
-                        except YabaiError:
-                            pass
+                        if self._space_occupied(current):
+                            raise YabaiError("Space occupied during cleanup")
+                        self.runner.run("space", str(sp_idx), "--destroy")
+                        pending = any(s.get("uuid") == lease["space_uuid"]
+                                      for s in self.runner.query("query", "--spaces"))
 
-        if not dry_run:
+        if not dry_run and not pending:
             self.vdisplay_stop(lease_id)
             def _pop(all_leases: dict[str, dict[str, Any]]) -> None:
                 all_leases.pop(lease_id, None)
@@ -2872,6 +2900,7 @@ class YabaiWM:
             "lease_id": lease_id,
             "dry_run": dry_run,
             "actions": actions,
+            "cleanup_pending": pending,
         }
 
     def sandbox_list(self) -> list[dict[str, Any]]:
@@ -2897,6 +2926,7 @@ class YabaiWM:
     def sandbox_gc(self, dry_run: bool = False) -> dict[str, Any]:
         items = self.sandbox_list()
         removed = []
+        pending = []
         for item in items:
             if item["stale"]:
                 res = self.sandbox_release(
@@ -2905,7 +2935,7 @@ class YabaiWM:
                     close_windows=False,
                     dry_run=dry_run,
                 )
-                removed.append(res)
+                (pending if res["cleanup_pending"] else removed).append(res)
         pruned_rules = self.prune_agent_rules(dry_run=dry_run)
         pruned_signals = self.prune_agent_signals(dry_run=dry_run)
         pruned_artifacts = self.store.prune_artifacts(dry_run=dry_run)
@@ -2915,6 +2945,7 @@ class YabaiWM:
         return {
             "dry_run": dry_run,
             "removed_leases": removed,
+            "pending_leases": pending,
             "pruned_rules": pruned_rules["removed"],
             "pruned_signals": pruned_signals["removed"],
             "pruned_artifacts": pruned_artifacts,
@@ -2923,17 +2954,15 @@ class YabaiWM:
     def sandbox_reap_all(self, close_windows: bool = True, destroy_space: bool = True, dry_run: bool = False) -> dict[str, Any]:
         items = self.sandbox_list()
         released = []
+        pending = []
         for item in items:
-            released.append(
-                self.sandbox_release(
-                    item["lease_id"],
-                    destroy_space=destroy_space,
-                    close_windows=close_windows,
-                    dry_run=dry_run,
-                )
+            result = self.sandbox_release(
+                item["lease_id"], destroy_space=destroy_space,
+                close_windows=close_windows, dry_run=dry_run,
             )
+            (pending if result["cleanup_pending"] else released).append(result)
         pruned = self.prune_agent_rules(dry_run=dry_run)
-        return {"dry_run": dry_run, "released": released, "pruned_rules": pruned["removed"]}
+        return {"dry_run": dry_run, "released": released, "pending": pending, "pruned_rules": pruned["removed"]}
 
     # ---- Declarative Layout Engine ----
 

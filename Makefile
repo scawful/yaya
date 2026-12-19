@@ -1,4 +1,4 @@
-.PHONY: build test eval install lint clean
+.PHONY: build test eval eval-live install lint clean
 
 build:
 	./scripts/build_ax.sh
@@ -19,3 +19,6 @@ install: build
 clean:
 	rm -f bin/yaya-ax
 	rm -rf __pycache__ tests/__pycache__ .pytest_cache
+
+eval-live: build
+	python3 evals/run_eval.py --live

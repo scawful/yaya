@@ -557,7 +557,9 @@ func runSoM(
   if let rx = queryRegex {
     marks = marks.filter { m in
       let hay = "\(m.role) \(m.text)"
-      return rx.firstMatch(in: hay, options: [], range: NSRange(hay.startIndex..<hay.endIndex, in: hay)) != nil
+      return [m.text, m.role, hay].contains { value in
+        rx.firstMatch(in: value, options: [], range: NSRange(value.startIndex..<value.endIndex, in: value)) != nil
+      }
     }
   }
 
@@ -923,11 +925,9 @@ func runInput(
     guard let text = textOpt, !text.isEmpty else {
       JSONOut.fail("--text required for op=type")
     }
-    let units = Array(text.utf16)
-    var pos = 0
-    while pos < units.count {
-      let end = min(pos + 16, units.count)
-      var chunk = Array(units[pos..<end])
+    // AppKit can discard multi-character key events posted to a background PID.
+    for scalar in text.unicodeScalars {
+      var chunk = Array(String(scalar).utf16)
       for down in [true, false] {
         guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else {
           JSONOut.fail("failed to create unicode keyboard CGEvent")
@@ -938,7 +938,6 @@ func runInput(
         }
         events.append(ev)
       }
-      pos = end
     }
   } else if op == "scroll" {
     let dy = dyOpt ?? -120
@@ -1278,7 +1277,18 @@ func runOSState() {
     }
   }
 
-  let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+  let front = NSWorkspace.shared.frontmostApplication
+  let frontApp = front?.localizedName ?? ""
+  var focusedID: CGWindowID = 0
+  if CommandLine.arguments.contains("--check-focus"), AXIsProcessTrusted(), let front = front {
+    let app = AXUIElementCreateApplication(front.processIdentifier)
+    AXUIElementSetMessagingTimeout(app, 0.3)
+    var ref: CFTypeRef?
+    if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+       let window = ref {
+      focusedID = axWindowID(window as! AXUIElement) ?? 0
+    }
+  }
   let blockers: [String] = [
     screenLocked ? "screen_locked" : nil,
     launchpadActive ? "launchpad_active" : nil,
@@ -1296,6 +1306,9 @@ func runOSState() {
     "spotlight_active": spotlightActive,
     "quick_launcher": quickLauncherActive as Any,
     "frontmost_app": frontApp,
+    "frontmost_pid": front?.processIdentifier ?? -1,
+    "focused_window_id": focusedID,
+    "cursor": [NSEvent.mouseLocation.x, NSEvent.mouseLocation.y],
     "human_idle_sec": round(idleSec * 100.0) / 100.0,
     "human_actively_interacting": idleSec < 0.75,
     "safe_to_mutate_spaces": blockers.isEmpty,
@@ -1548,7 +1561,7 @@ case "action":
   let actionName = argValue(args, "--action") ?? "AXPress"
   let setValue = argValue(args, "--value")
   let matchIndex = argValue(args, "--index").flatMap { Int($0) } ?? 0
-  let maxDepth = argValue(args, "--max-depth").flatMap { Int($0) } ?? 8
+  let maxDepth = argValue(args, "--max-depth").flatMap { Int($0) } ?? 16
   let primeAX = args.contains("--prime-ax")
   let strict = args.contains("--strict")
 

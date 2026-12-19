@@ -46,8 +46,29 @@ git clone https://github.com/scawful/yaya.git
 cd yaya
 make install   # builds bin/yaya-ax and symlinks yaya + yaya-ax into ~/bin
 make test      # 32 unit tests (offline mocks)
-make eval      # 8 live Mini-MacArena checks (SCK + Vision SoM + ROI + TCC + drag + MCP budget)
+make eval      # accepts explicit permission rejection when PostEvent is unavailable
+make eval-live # requires actual receiver events and stable desktop samples
 ```
+
+## Background qualification
+
+Run `make eval-live` with a stable foreground window. The receiver checks click and
+double-click positions, four drag samples and the endpoint, typed Unicode events,
+a modified key and scrolling. It compares the foreground PID, focused window ID
+and cursor before and after each operation. Moving the mouse during a check can
+invalidate the run. Keyboard receipt is measured in a process-local AppKit event
+monitor, before first-responder handling. Confirm application behavior separately.
+
+Use `--find` with pointer operations such as `--op click`. AX operations such as
+`--op press` use `--role`, `--title` and `--identifier`. A posted event still needs
+a verified outcome. Inspect `verified` and the expected UI state.
+
+Space reservations are serialized across processes sharing a state directory.
+Use `--no-create` when the Dock scripting addition is unavailable or unreliable.
+Launch a direct executable when possible. Cleanup matches window ID, PID and app,
+preserves unknown windows, and retains the lease when requested cleanup is
+incomplete. Inspect `cleanup_pending` or the pending list before retrying.
+Use `sandbox release` without `--destroy-space` to keep a test desktop for reuse.
 
 ## Quick Start
 
