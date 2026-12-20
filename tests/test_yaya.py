@@ -205,7 +205,8 @@ def make_wm(tmp_path: Path, runner: MockYabaiRunner | None = None, locked_spaces
     barista_state = tmp_path / "barista_state.json"
     if locked_spaces is not None:
         barista_state.write_text(json.dumps({"spaces": {"locked_spaces": locked_spaces}}), encoding="utf-8")
-    return YabaiWM(runner=runner, store=store, barista_state_path=barista_state, ax_bin=ax_bin), runner
+    return YabaiWM(runner=runner, store=store, barista_state_path=barista_state, ax_bin=ax_bin,
+                   policy_path=tmp_path / "policy.json"), runner
 
 
 def test_parse_external_bar():
@@ -1149,3 +1150,70 @@ def test_failed_launch_cleans_one_shot_rule(tmp_path, monkeypatch):
         with pytest.raises(FileNotFoundError):
             wm.sandbox_launch(lease["lease_id"], "Missing", command=["missing"], one_shot=True)
     assert runner.rules == before
+
+
+def test_reuse_only_policy_acquire_and_clean(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAYA_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YAYA_HUD", "0")
+    wm, runner = make_wm(tmp_path)
+    wm.policy_path.write_text('{"allow_space_create_destroy": false}')
+    assert wm.doctor()["policy"]["path"] == str(wm.policy_path)
+    assert not wm.doctor()["policy"]["allow_space_create_destroy"]
+    assert wm.space_clean()["destroyed"] == []
+    assert wm.sandbox_acquire("one")["space_index"] == 3
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "yaya_sandbox", "arguments": {
+               "action": "acquire", "owner": "two", "create_if_needed": True}}}
+    result = handle_request(wm, req)["result"]
+    assert result["isError"] and "space_creation_disabled_by_policy" in result["content"][0]["text"]
+    assert not any("--create" in cmd or "--destroy" in cmd for cmd in runner.commands)
+
+
+@pytest.mark.parametrize("action", ["release", "gc", "reap_all"])
+def test_reuse_only_keeps_previously_created_space(tmp_path, monkeypatch, action):
+    monkeypatch.setenv("YAYA_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YAYA_HUD", "0")
+    wm, runner = make_wm(tmp_path, locked_spaces={"3": True})
+    lease = wm.sandbox_acquire("one", ttl_sec=-1)
+    assert lease["created_space"]
+    wm.policy_path.write_text('{"allow_space_create_destroy": false}')
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "yaya_sandbox", "arguments": {
+               "action": action, "lease_id": lease["lease_id"], "destroy_space": True}}}
+    result = handle_request(wm, req)["result"]
+    assert "space_destruction_disabled_by_policy" in result["content"][0]["text"]
+    assert wm.store.read_leases() == {}
+    assert not any("--destroy" in cmd for cmd in runner.commands)
+
+
+def test_space_policy_rejects_string_false(tmp_path):
+    wm, runner = make_wm(tmp_path)
+    wm.policy_path.write_text('{"allow_space_create_destroy": "false"}')
+    with pytest.raises(YabaiError, match="must be a boolean"):
+        wm.space_clean()
+    assert not any("--destroy" in cmd for cmd in runner.commands)
+
+
+def test_expired_space_reserved_until_gc(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAYA_NO_BARISTA_NOTIFY", "1")
+    monkeypatch.setenv("YAYA_HUD", "0")
+    wm, runner = make_wm(tmp_path)
+    wm.sandbox_acquire("expired", ttl_sec=-1)
+    assert wm.build_scene()["summary"]["eligible_sandbox_spaces"] == []
+    assert wm.space_clean()["destroyed"] == []
+    with pytest.raises(YabaiError, match="no eligible"):
+        wm.sandbox_acquire("next", create_if_needed=False)
+    wm.sandbox_gc()
+    assert wm.build_scene()["summary"]["eligible_sandbox_spaces"] == [3]
+    assert not any("--destroy" in cmd for cmd in runner.commands)
+
+
+def test_space_policy_cli_override(tmp_path, monkeypatch, capsys):
+    import yaya
+    policy = tmp_path / "reuse.json"
+    policy.write_text('{"allow_space_create_destroy": false}')
+    monkeypatch.setenv("YAYA_POLICY_FILE", str(policy))
+    monkeypatch.setenv("YAYA_STATE_DIR", str(tmp_path / "state"))
+    with mock.patch.object(yaya.YabaiRunner, "run", side_effect=AssertionError("unexpected yabai call")):
+        assert yaya.main(["space", "clean"]) == 0
+    assert json.loads(capsys.readouterr().out)["reason"] == "space_destruction_disabled_by_policy"

@@ -21,7 +21,7 @@ description: Use for isolated macOS GUI testing and background computer-use auto
    - Zero-VLM repeat runs: `yaya macro record|list|replay` (requires human-reviewed `--review-sha256`).
    - Safety: `~/.config/yaya/policy.json` (`yaya init-policy`) blocks sensitive apps & gates destructive titles; every action logs to `~/.local/state/yaya/audit.jsonl`.
 5. **Always clean up (zero-spill)**:
-   `yaya sandbox release "$LEASE" --close-windows --destroy-space` (or `yaya sandbox gc`). Inspect `cleanup_pending` for preserved windows. On hosts with unreliable Dock scripting use `--no-create` when acquiring and omit `--destroy-space` when releasing.
+   `yaya sandbox release "$LEASE" --close-windows --destroy-space` (or `yaya sandbox gc`). Inspect `cleanup_pending` for preserved windows. Check `doctor.policy.allow_space_create_destroy`. When false, reuse existing hidden Spaces only. If none is available, defer the run. Avoid direct yabai creation or destruction. On older servers use `--no-create` (MCP `create_if_needed=false`) and omit `--destroy-space`.
 
 ## Reference
 - [references/sandbox-lifecycle.md](references/sandbox-lifecycle.md)

@@ -70,18 +70,25 @@ DEFAULT_POLICY: dict[str, Any] = {
     "destructive_title_regex": r"\b(Delete|Erase|Send|Purchase|Approve|Allow|Reset|Format)\b",
     "allow_global_input": False,
     "allow_virtual_display": False,
+    "allow_space_create_destroy": True,
     "audit_required": True,
 }
 
 
+def resolve_policy_path(policy_path: Path | None = None) -> Path:
+    return policy_path or Path(os.environ.get("YAYA_POLICY_FILE", str(DEFAULT_POLICY_FILE))).expanduser()
+
+
 def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
-    path = policy_path or Path(os.environ.get("YAYA_POLICY_FILE", str(DEFAULT_POLICY_FILE))).expanduser()
+    path = resolve_policy_path(policy_path)
     if not path.exists():
         return dict(DEFAULT_POLICY)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise YabaiError(f"malformed policy file (expected JSON object): {path}")
+        if not isinstance(data.get("allow_space_create_destroy", True), bool):
+            raise YabaiError(f"allow_space_create_destroy must be a boolean in {path}")
         merged = dict(DEFAULT_POLICY)
         merged.update(data)
         return merged
@@ -869,7 +876,7 @@ class YabaiWM:
         return load_policy(self.policy_path)
 
     def init_policy(self, force: bool = False) -> dict[str, Any]:
-        path = self.policy_path or Path(os.environ.get("YAYA_POLICY_FILE", str(DEFAULT_POLICY_FILE))).expanduser()
+        path = resolve_policy_path(self.policy_path)
         if path.exists() and not force:
             return {"path": str(path), "created": False, "policy": load_policy(path)}
         StateStore._atomic_write_json(path, DEFAULT_POLICY)
@@ -1184,8 +1191,11 @@ class YabaiWM:
                 return {"switched_to": int(idx), "label": s.get("label")}
         raise YabaiError(f"no space with index or label '{target}'")
 
+    @serialized_lifecycle
     def space_clean(self, dry_run: bool = False) -> dict[str, Any]:
         """Safely destroy empty, non-visible, non-fullscreen, Barista-unlocked, unleased Spaces."""
+        if not self.get_policy()["allow_space_create_destroy"]:
+            return {"dry_run": dry_run, "destroyed": [], "reason": "space_destruction_disabled_by_policy"}
         self.wait_until_safe()
         scene = self.build_scene()
         # Count spaces per display so we never destroy the last Space on a display
@@ -1203,6 +1213,11 @@ class YabaiWM:
         for sp in candidates:
             d = sp["display"]
             if per_display.get(d, 0) <= 1:
+                continue
+            live = self._resolve_lease_space({"space_uuid": sp["uuid"]})
+            if (live["index"] != sp["index"] or live.get("display") != d
+                    or live.get("is-visible") or live.get("is-native-fullscreen")
+                    or self._space_occupied(live)):
                 continue
             per_display[d] -= 1
             destroyed.append({"index": sp["index"], "uuid": sp["uuid"], "display": d})
@@ -1315,11 +1330,12 @@ class YabaiWM:
         now = time.time()
         for lid, rec in leases.items():
             expires = rec.get("expires_at")
-            if expires and now > float(expires):
-                continue
+            # Expiration makes a lease eligible for GC. The reservation
+            # remains in effect until cleanup actually removes the lease.
             suuid = rec.get("space_uuid")
             if suuid:
-                lease_by_uuid[suuid] = {"lease_id": lid, "owner": rec.get("owner", "")}
+                lease_by_uuid[suuid] = {"lease_id": lid, "owner": rec.get("owner", ""),
+                                        "expired": bool(expires and now > float(expires))}
 
         display_by_index: dict[int, dict[str, Any]] = {}
         scene_displays = []
@@ -1351,7 +1367,8 @@ class YabaiWM:
             is_locked = str(idx) in locked or (suuid and suuid in locked)
             lease_info = lease_by_uuid.get(suuid)
             eligible = (
-                len(sp_windows) == 0
+                bool(suuid)
+                and len(sp_windows) == 0
                 and not bool(s.get("is-visible"))
                 and not bool(s.get("is-native-fullscreen"))
                 and not is_locked
@@ -2568,10 +2585,8 @@ class YabaiWM:
 
         self.wait_until_safe()
         scene = self.build_scene()
-        reserved = {r.get("space_uuid") for r in self.store.read_leases().values()}
         candidates = [
             s for s in scene["spaces"]
-            if s.get("uuid") and s["uuid"] not in reserved
             if s["eligible_for_sandbox"] and (display is None or s["display"] == display)
         ]
 
@@ -2581,6 +2596,8 @@ class YabaiWM:
         if chosen is None:
             if not create_if_needed:
                 raise YabaiError("no eligible empty non-visible space available and --no-create was set")
+            if not self.get_policy()["allow_space_create_destroy"]:
+                raise YabaiError("space_creation_disabled_by_policy: no eligible hidden Space to reuse")
             before_uuids = {s["uuid"] for s in scene["spaces"] if s.get("uuid")}
             create_args = ["space", "--create"]
             if display is not None:
@@ -2830,6 +2847,8 @@ class YabaiWM:
             raise YabaiError(f"unknown lease_id: {lease_id}")
         lease = leases[lease_id]
         actions: list[str] = []
+        keep_space = bool(destroy_space and lease.get("created_space")
+                          and not self.get_policy()["allow_space_create_destroy"])
 
         for label in lease.get("rules", []):
             actions.append(f"rule --remove {label}")
@@ -2874,7 +2893,9 @@ class YabaiWM:
                         remaining = residents()
                 pending = bool(remaining)
 
-            if destroy_space and lease.get("created_space"):
+            if keep_space:
+                actions.append(f"preserve space {sp_idx} (space_destruction_disabled_by_policy)")
+            elif destroy_space and lease.get("created_space"):
                 current = self._resolve_lease_space(lease)
                 if remaining or current.get("is-visible") or current["index"] != sp_idx:
                     pending = True
@@ -3589,9 +3610,11 @@ class YabaiWM:
             "screen_capture": bool(os_st.get("screen_capture_trusted", False)),
             "post_event": bool(os_st.get("post_event_trusted", False)),
         }
+        policy_path = resolve_policy_path(self.policy_path)
         checks["policy"] = {
-            "path": str(DEFAULT_POLICY_FILE),
-            "exists": DEFAULT_POLICY_FILE.exists(),
+            "path": str(policy_path),
+            "exists": policy_path.exists(),
+            "allow_space_create_destroy": pol["allow_space_create_destroy"],
             "allow_global_input": bool(pol.get("allow_global_input", False)),
             "allow_virtual_display": bool(pol.get("allow_virtual_display", False)),
         }

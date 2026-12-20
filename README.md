@@ -14,7 +14,7 @@ Agents driving macOS GUIs usually burn tokens on full-screen screenshots, hijack
 - **Isolated Agent Space Leases (`yaya sandbox acquire|launch|release|list|gc|reap-all`)**:
   - Reuses an eligible empty, hidden, unlocked, unleased Space — or creates one via `yabai -m space --create` with **UUID verification**.
   - Installs a scoped `yaya-*` exact-app rule *before* launching in background (`open -g -a`).
-  - **Zero-spill release**: tracks agent-spawned apps/PIDs, cleanly closes/quits stubborn agent-owned dialogs (e.g. `NSOpenPanel`), and **refuses** to destroy a Space if any window remains on it.
+  - Cleanup checks window ID, PID and app before closing owned windows. Unrecognized windows stay open and can leave cleanup pending.
 - **Anti-Collision OS Shell Guard (`yaya os-state`)**: Detects **Launchpad**, **Mission Control**, **Spotlight / Raycast / Alfred**, **Screen Lock**, and human HID idle time via CoreGraphics — automatically deferring space mutations while the user is in a system transition.
 - **Visible Computer-Use Indicators (`yaya hud` + Barista Pill)**:
   - Non-activating, click-through AppKit HUD (`--mode banner` or glowing `--mode border --target <wid>`) that never steals focus or enters `Cmd+Tab`.
@@ -69,6 +69,22 @@ Launch a direct executable when possible. Cleanup matches window ID, PID and app
 preserves unknown windows, and retains the lease when requested cleanup is
 incomplete. Inspect `cleanup_pending` or the pending list before retrying.
 Use `sandbox release` without `--destroy-space` to keep a test desktop for reuse.
+
+### Reuse existing desktops on hosts with unreliable Dock scripting
+
+Set `"allow_space_create_destroy": false` in the policy file shown by
+`yaya doctor`. The default is `true` for compatibility. This applies to Yaya's
+CLI, MCP, and Barista actions that call Yaya. It does not affect direct yabai
+commands. Existing MCP servers running older code must reconnect to pick up
+the new implementation. Check `yaya_observe(mode="doctor")` for the flag.
+
+- Acquire still leases an eligible hidden Space. If none exists, it returns
+  `space_creation_disabled_by_policy` even when MCP requests creation.
+- Release, GC and Reap All preserve desktops, including those created before
+  the policy changed. They can still remove rules and release leases.
+  Inspect the returned actions for `space_destruction_disabled_by_policy`.
+- `yaya space clean` returns an empty list without contacting yabai.
+- Expired leases reserve their desktops until released or collected.
 
 ## Quick Start
 
